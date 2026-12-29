@@ -6,6 +6,7 @@ use pop_sim::types::{
     EF_SETTLEMENT, EF_STUCK, EF_WALKER, ENTITY_CAP, MANA_THRESHOLDS, MAP_SIZE, PHENOM_SLOT_0,
     TILE_COUNT, VERTEX_GRID,
 };
+use pop_sim::entities::offset_tile;
 use pop_sim::GameState;
 
 use crate::framebuffer::Framebuffer;
@@ -349,6 +350,15 @@ fn active_world<'a>(assets: &'a AssetPack, state: &GameState) -> &'a WorldAssets
         .expect("AssetPack contains at least one world")
 }
 
+fn battle_opponent<'a>(state: &'a GameState, e: &Entity) -> Option<(u16, &'a Entity)> {
+    if (e.flags & EF_BATTLE) == 0 || !(1..=ENTITY_CAP as i16).contains(&e.aux) {
+        return None;
+    }
+    let opp_marker = e.aux as u16;
+    let opp = &state.entities[opp_marker as usize - 1];
+    (opp.flags != 0).then_some((opp_marker, opp))
+}
+
 fn minimap_terrain_color(world: &WorldAssets, terr: u8) -> u8 {
     match terr {
         0x00 | 0x10 => world.params.minimap_colors[0],
@@ -530,8 +540,8 @@ impl Renderer {
                     }
                     let step = (e.anim_state & 7) as i32;
                     let (dx_step, dy_step, _) = move_dir_info(e.move_delta);
-                    let dest_t = (t as i32 + e.move_delta as i32).clamp(0, TILE_COUNT as i32 - 1);
-                    let h1 = state.terrain.tile_height[dest_t as usize] as i32;
+                    let h1 = offset_tile(t as u16, e.move_delta as i16)
+                        .map_or(h, |dest_t| state.terrain.tile_height[dest_t] as i32);
                     let ex = 184 + 16 * (u as i32 - v as i32) + step * dx_step;
                     let ey = 64 + 8 * (u as i32 + v as i32 - h - 1) + step * dy_step + (h - h1) * step;
                     let frame = (e.aux as usize).clamp(0, 12);
@@ -553,13 +563,16 @@ impl Renderer {
                     continue;
                 }
 
-                if e.owner == state.local_side {
-                    visible_own_flags |= e.flags;
-                    if e.spawned_from_tile != 0 {
-                        visible_own_flags |= EF_SETTLEMENT;
+                let opp = battle_opponent(state, e);
+                for participant in [Some(e), opp.map(|(_, o)| o)].into_iter().flatten() {
+                    if participant.owner == state.local_side {
+                        visible_own_flags |= participant.flags;
+                        if participant.spawned_from_tile != 0 {
+                            visible_own_flags |= EF_SETTLEMENT;
+                        }
+                    } else {
+                        visible_own_flags |= participant.flags & 0xf8;
                     }
-                } else {
-                    visible_own_flags |= e.flags & 0xf8;
                 }
                 visible_sfx_flags |= e.flags & (EF_BATTLE | EF_RUINS);
 
@@ -569,8 +582,8 @@ impl Renderer {
                     && (e.flags & (EF_SETTLEMENT | EF_BATTLE | EF_BLOCKED | EF_STUCK | EF_RUINS | EF_CHEER)) == 0;
                 let (ex, ey) = if is_moving {
                     let step = (e.anim_state & 7) as i32;
-                    let dest_t = (t as i32 + e.move_delta as i32).clamp(0, TILE_COUNT as i32 - 1);
-                    let h1 = state.terrain.tile_height[dest_t as usize] as i32;
+                    let h1 = offset_tile(t as u16, e.move_delta as i16)
+                        .map_or(h, |dest_t| state.terrain.tile_height[dest_t] as i32);
                     (
                         184 + 16 * (u as i32 - v as i32) + step * dx_step,
                         64 + 8 * (u as i32 + v as i32 - h - 1) + step * dy_step + (h - h1) * step,
@@ -606,7 +619,23 @@ impl Renderer {
                         y: ey,
                     });
                 }
-                if state.queried_entity == marker && self.draw_queue.len() < MAX_DRAW_QUEUE {
+                if let Some((opp_marker, opp_e)) = opp {
+                    if opp_marker != marker
+                        && state.factions[opp_e.owner.index()].leader_idx == opp_marker
+                        && self.draw_queue.len() < MAX_DRAW_QUEUE
+                    {
+                        let icon = if opp_e.owner == Side::Good { 0x4a } else { 0x4b };
+                        self.draw_queue.push(DrawPayload::Sprite {
+                            id: icon,
+                            x: ex + 8,
+                            y: ey,
+                        });
+                    }
+                }
+                if (state.queried_entity == marker
+                    || opp.is_some_and(|(opp_marker, _)| state.queried_entity == opp_marker))
+                    && self.draw_queue.len() < MAX_DRAW_QUEUE
+                {
                     self.draw_queue.push(DrawPayload::Sprite {
                         id: 0x44,
                         x: ex + 8,
@@ -738,7 +767,10 @@ impl Renderer {
                     if parity == 0 { 8 } else { 9 }
                 } else if occ > 0 && occ as usize <= ENTITY_CAP {
                     let e = &state.entities[occ as usize - 1];
-                    if (e.flags & EF_RUINS) != 0 {
+                    let opp_is_local = battle_opponent(state, e)
+                        .is_some_and(|(_, opp)| opp.owner == state.local_side);
+                    let visible = state.one_player || e.owner == state.local_side || opp_is_local;
+                    if e.flags == 0 || (e.flags & EF_RUINS) != 0 || !visible {
                         minimap_terrain_color(world, state.terrain.tile_terrain[t])
                     } else if (e.flags & EF_BATTLE) != 0 {
                         if parity == 0 { 8 } else { 15 }
@@ -1344,5 +1376,199 @@ mod tests {
             let _ = state.step_tick();
         }
         let _ = renderer.render_game(&mut fb, &state, &pack, &ui);
+    }
+
+    #[test]
+    fn minimap_hides_enemies_in_2p_mode_except_battles_with_own_units() {
+        let assets = make_synthetic_assets();
+        let mut state = flat_empty_state();
+        state.one_player = false;
+        state.local_side = Side::Good;
+        state.anim_parity = 0;
+
+        // Slot 0: own Good walker at (10, 10) -> minimap (64, 10).
+        state.entities[0] = Entity {
+            flags: EF_WALKER,
+            owner: Side::Good,
+            strength: 50,
+            tile_idx: 10 * 64 + 10,
+            ..Entity::default()
+        };
+        state.terrain.tile_entity[10 * 64 + 10] = 1;
+
+        // Slot 1: enemy Evil walker at (20, 10) -> minimap (74, 15).
+        state.entities[1] = Entity {
+            flags: EF_WALKER,
+            owner: Side::Evil,
+            strength: 50,
+            tile_idx: 10 * 64 + 20,
+            ..Entity::default()
+        };
+        state.terrain.tile_entity[10 * 64 + 20] = 2;
+
+        // Slot 2: enemy Evil settlement at (14, 10) -> minimap (68, 12).
+        state.entities[2] = Entity {
+            flags: EF_SETTLEMENT,
+            owner: Side::Evil,
+            strength: 100,
+            tile_idx: 10 * 64 + 14,
+            ..Entity::default()
+        };
+        state.terrain.tile_entity[10 * 64 + 14] = 3;
+
+        // Slot 3: enemy Evil defender in battle at (30, 10) -> minimap (84, 20),
+        // with aux pointing to slot 4 (own Good attacker).
+        state.entities[3] = Entity {
+            flags: EF_WALKER | EF_BATTLE,
+            owner: Side::Evil,
+            strength: 50,
+            aux: 5,
+            tile_idx: 10 * 64 + 30,
+            ..Entity::default()
+        };
+        state.terrain.tile_entity[10 * 64 + 30] = 4;
+        state.entities[4] = Entity {
+            flags: EF_WALKER | EF_BATTLE,
+            owner: Side::Good,
+            strength: 50,
+            aux: 4,
+            tile_idx: 10 * 64 + 30,
+            ..Entity::default()
+        };
+        state.entity_count = 5;
+
+        let mut fb = Framebuffer::new(assets.gameplay_palette.clone());
+        let mut renderer = Renderer::new();
+        // Place camera away from test tiles so synthetic solid 16x16 crosshair `0x54` doesn't cover them.
+        let ui = HudUiState {
+            cam_x: 50,
+            cam_y: 50,
+            show_cursor: false,
+            ..HudUiState::default()
+        };
+        renderer.render_game(&mut fb, &state, &assets, &ui);
+
+        // Own unit visible (color 15); enemy walker and settlement hidden as water (14);
+        // battle involving own unit remains visible (color 8 on anim_parity 0).
+        assert_eq!(fb.get_pixel(64, 10), Some(15));
+        assert_eq!(fb.get_pixel(74, 15), Some(14));
+        assert_eq!(fb.get_pixel(68, 12), Some(14));
+        assert_eq!(fb.get_pixel(84, 20), Some(8));
+
+        // In 1P mode, enemy dots render normally.
+        state.one_player = true;
+        renderer.render_game(&mut fb, &state, &assets, &ui);
+        assert_eq!(fb.get_pixel(74, 15), Some(8));
+        assert_eq!(fb.get_pixel(68, 12), Some(state.players[Side::Evil.index()].minimap_color));
+    }
+
+    #[test]
+    fn battle_attacker_retains_leader_query_badges_and_own_flags() {
+        let mut assets = make_synthetic_assets();
+        assets.worlds[0].sprites[0x4a] = Surface::solid(16, 16, 10); // Good Leader Ankh
+        assets.worlds[0].sprites[0x44] = Surface::solid(16, 16, 11); // Query shield
+
+        let mut state = flat_empty_state();
+        state.local_side = Side::Good;
+        let t = 3 * 64 + 3; // u=3, v=3, h=0 -> ex=192, ey=64+8*(6-1)=104
+
+        // Slot 0 (marker 1): attacking Good Leader with spawned_from_tile != 0.
+        state.entities[0] = Entity {
+            flags: EF_WALKER | EF_BATTLE,
+            owner: Side::Good,
+            strength: 100,
+            aux: 2,
+            tile_idx: t,
+            spawned_from_tile: 1,
+            ..Entity::default()
+        };
+        // Slot 1 (marker 2): defending Evil walker occupying tile_entity[t].
+        state.entities[1] = Entity {
+            flags: EF_WALKER | EF_BATTLE,
+            owner: Side::Evil,
+            strength: 80,
+            aux: 1,
+            tile_idx: t,
+            ..Entity::default()
+        };
+        state.terrain.tile_entity[t as usize] = 2;
+        state.entity_count = 2;
+        state.factions[Side::Good.index()].leader_idx = 1;
+
+        let mut fb = Framebuffer::new(assets.gameplay_palette.clone());
+        let mut renderer = Renderer::new();
+        let ui = HudUiState {
+            show_cursor: false,
+            ..HudUiState::default()
+        };
+        let report = renderer.render_game(&mut fb, &state, &assets, &ui);
+        assert_ne!(report.visible_own_flags & EF_WALKER, 0);
+        assert_ne!(report.visible_own_flags & EF_SETTLEMENT, 0);
+        assert_eq!(fb.get_pixel(200, 104), Some(10), "attacking leader badge missing");
+
+        // Now clear leader and query the attacking unit instead.
+        state.factions[Side::Good.index()].leader_idx = 0;
+        state.queried_entity = 1;
+        renderer.render_game(&mut fb, &state, &assets, &ui);
+        assert_eq!(fb.get_pixel(200, 104), Some(11), "attacking query badge missing");
+    }
+
+    #[test]
+    fn west_edge_slope_interpolation_does_not_wrap_x() {
+        let assets = make_synthetic_assets();
+        let t = 2 * 64; // mx=0, my=2
+        let wrapped_t = 64 + 63; // (63, 1), what (t - 1) would wrap to
+
+        let make_walker_state = |wrapped_h: u8| {
+            let mut s = flat_empty_state();
+            s.terrain.tile_height[wrapped_t] = wrapped_h;
+            s.entities[0] = Entity {
+                flags: EF_WALKER,
+                owner: Side::Good,
+                strength: 50,
+                tile_idx: t,
+                move_delta: -1,
+                anim_state: 7,
+                ..Entity::default()
+            };
+            s.terrain.tile_entity[t as usize] = 1;
+            s.entity_count = 1;
+            s
+        };
+
+        let ui = HudUiState {
+            show_cursor: false,
+            ..HudUiState::default()
+        };
+        let mut renderer = Renderer::new();
+        let mut fb_flat = Framebuffer::new(assets.gameplay_palette.clone());
+        let mut fb_east = Framebuffer::new(assets.gameplay_palette.clone());
+        renderer.render_game(&mut fb_flat, &make_walker_state(0), &assets, &ui);
+        renderer.render_game(&mut fb_east, &make_walker_state(6), &assets, &ui);
+        assert_eq!(
+            fb_east.pixels, fb_flat.pixels,
+            "west-edge walker wrapped across X to sample (63, 1)"
+        );
+
+        let make_phenom_state = |wrapped_h: u8| {
+            let mut s = flat_empty_state();
+            s.terrain.tile_height[wrapped_t] = wrapped_h;
+            s.entities[PHENOM_SLOT_0] = Entity {
+                flags: EF_WALKER,
+                tile_idx: t,
+                move_delta: -1,
+                anim_state: 7,
+                aux: 0,
+                ..Entity::default()
+            };
+            s.terrain.tile_entity[t as usize] = (PHENOM_SLOT_0 + 1) as u8;
+            s
+        };
+        renderer.render_game(&mut fb_flat, &make_phenom_state(0), &assets, &ui);
+        renderer.render_game(&mut fb_east, &make_phenom_state(6), &assets, &ui);
+        assert_eq!(
+            fb_east.pixels, fb_flat.pixels,
+            "west-edge phenomenon wrapped across X to sample (63, 1)"
+        );
     }
 }

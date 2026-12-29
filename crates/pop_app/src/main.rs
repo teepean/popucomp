@@ -1573,16 +1573,26 @@ impl App {
             return;
         }
 
+        let modal_open = self.modal.is_some();
         match self.mode {
             AppMode::Intro => {
-                self.intro
-                    .render(fb, &self.assets, Some((self.hud_ui.mouse_x, self.hud_ui.mouse_y)));
+                let intro_mouse = if modal_open {
+                    None
+                } else {
+                    Some((self.hud_ui.mouse_x, self.hud_ui.mouse_y))
+                };
+                self.intro.render(fb, &self.assets, intro_mouse);
             }
             AppMode::Playing => {
                 fb.palette = self.assets.gameplay_palette.clone();
+                let prev_show = self.hud_ui.show_cursor;
+                if modal_open {
+                    self.hud_ui.show_cursor = false;
+                }
                 self.last_report =
                     self.renderer
                         .render_game(fb, &self.state, &self.assets, &self.hud_ui);
+                self.hud_ui.show_cursor = prev_show;
             }
             AppMode::Victory => {
                 if let Some(vc) = &self.victory {
@@ -1610,6 +1620,16 @@ impl App {
             let tx = bx + (bw - text_w) / 2;
             fb.draw_text(&font, tx, 7, shown, Some(10));
         }
+
+        if self.hud_ui.show_cursor && (modal_open || self.mode == AppMode::Victory) {
+            draw_overlay_cursor(
+                fb,
+                &self.assets,
+                &self.state,
+                self.hud_ui.mouse_x as i32,
+                self.hud_ui.mouse_y as i32,
+            );
+        }
     }
 
     fn save_screenshot(&mut self, fb: &Framebuffer) {
@@ -1631,6 +1651,39 @@ fn truncate_banner(msg: &str, max_chars: usize) -> (&str, usize) {
     match msg.char_indices().nth(max_chars) {
         Some((byte_idx, _)) => (&msg[..byte_idx], max_chars),
         None => (msg, msg.chars().count()),
+    }
+}
+
+fn draw_overlay_cursor(
+    fb: &mut Framebuffer,
+    assets: &AssetPack,
+    state: &GameState,
+    mx: i32,
+    my: i32,
+) {
+    let world = assets
+        .worlds
+        .get(state.world_idx as usize)
+        .or_else(|| assets.worlds.first());
+    if let Some(w) = world {
+        if let Some(arrow) = w.sprites.get(0x81).filter(|s| s.has_opaque_pixel()) {
+            fb.blit_surface_masked(arrow, mx, my);
+            return;
+        }
+        let hand_idx = if state.local_side == Side::Good {
+            0x4e
+        } else {
+            0x4f
+        };
+        if let Some(hand) = w.sprites.get(hand_idx).filter(|s| s.has_opaque_pixel()) {
+            fb.blit_surface_masked(hand, mx, my);
+            return;
+        }
+    }
+    for i in 0..7 {
+        fb.set_pixel(mx + i, my + i, 5);
+        fb.set_pixel(mx + i, my, 5);
+        fb.set_pixel(mx, my + i, 5);
     }
 }
 
@@ -2325,5 +2378,42 @@ mod tests {
         app.step_simulation_if_ready();
         assert_eq!(app.state.terrain.heightmap[vidx], 2);
         assert!(app.local_cmd_queue.is_empty());
+    }
+
+    #[test]
+    fn modal_renders_mouse_cursor_on_top_of_dialog() {
+        use pop_assets::pack::{WorldAssets, WorldVisualSource};
+        use pop_assets::planar::Surface;
+
+        let mut app = make_test_app();
+        app.assets.worlds.push(WorldAssets {
+            params: WorldParams::default(),
+            tiles: vec![Surface::solid(32, 24, 12); 67],
+            tiles_source: WorldVisualSource::Dos,
+            sprites: vec![Surface::transparent(16, 16); 198],
+            cliff_skirt_sw: None,
+            cliff_skirt_se: None,
+            monsters: Vec::new(),
+        });
+        app.mode = AppMode::Playing;
+        app.modal = Some(ModalDialog::game_setup(false));
+        app.hud_ui.mouse_x = 120;
+        app.hud_ui.mouse_y = 90;
+
+        // 1. With Amiga menu pointer sprite 0x81 present, cursor draws on top of modal.
+        let mut arrow = Surface::transparent(16, 16);
+        arrow.set(0, 0, 15);
+        app.assets.worlds[0].sprites[0x81] = arrow;
+        let mut fb = Framebuffer::new(app.assets.gameplay_palette.clone());
+        app.render(&mut fb);
+        assert_eq!(fb.get_pixel(120, 90), Some(15));
+
+        // 2. When 0x81 is blank (DOS-only), falls back to local faction hand sprite (0x4e).
+        app.assets.worlds[0].sprites[0x81] = Surface::transparent(16, 16);
+        let mut hand = Surface::transparent(16, 16);
+        hand.set(0, 0, 11);
+        app.assets.worlds[0].sprites[0x4e] = hand;
+        app.render(&mut fb);
+        assert_eq!(fb.get_pixel(120, 90), Some(11));
     }
 }

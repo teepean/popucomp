@@ -143,9 +143,9 @@ pub fn parse_amiga_hunk(bytes: &[u8]) -> Result<AmigaHunkImage, AssetError> {
     let table_size = cur.read_u32_be("table_size")?;
     let first_hunk = cur.read_u32_be("first_hunk")?;
     let last_hunk = cur.read_u32_be("last_hunk")?;
-    if first_hunk > last_hunk {
+    if first_hunk > last_hunk || last_hunk >= table_size {
         return Err(AssetError::InvalidFormat(format!(
-            "invalid hunk range {first_hunk}..={last_hunk}"
+            "invalid hunk range {first_hunk}..={last_hunk} (table_size={table_size})"
         )));
     }
     let num_hunks = last_hunk
@@ -442,6 +442,27 @@ mod tests {
         assert!(matches!(
             parse_amiga_hunk(&bad_type),
             Err(AssetError::UnsupportedLayout(_))
+        ));
+
+        // last_hunk >= table_size must be rejected even when num_hunks <= table_size.
+        let mut oob_range = Vec::new();
+        for w in [
+            0x3f3u32, 0, 2, 1, 2, 1, 1, 0x3eb, 1, 0x3f2, 0x3eb, 1, 0x3f2,
+        ] {
+            push_u32(&mut oob_range, w);
+        }
+        assert!(matches!(
+            parse_amiga_hunk(&oob_range),
+            Err(AssetError::InvalidFormat(_))
+        ));
+
+        let mut max_range = Vec::new();
+        for w in [0x3f3u32, 0, 1, u32::MAX, u32::MAX, 1, 0x3eb, 1, 0x3f2] {
+            push_u32(&mut max_range, w);
+        }
+        assert!(matches!(
+            parse_amiga_hunk(&max_range),
+            Err(AssetError::InvalidFormat(_))
         ));
     }
 

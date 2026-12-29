@@ -479,23 +479,29 @@ impl GameState {
         self.players[enemy].is_ai = true;
     }
 
-    /// Computes diagonal mana bar marker position `(x, y)` with `i >= 1` clamped
-    /// so `mana <= -250` never underflows `MANA_THRESHOLDS`.
+    /// Computes diagonal mana bar marker position `(x, y)` aligned to the brass rail in
+    /// `qaz.pic` / `VGAQAZ.DAT` (`FUN_106d_158e`), staying inside the rail start-cap `(172, 14)`
+    /// for low/negative mana and capping at the rail end `(304, 80)` at/above `160,000` mana.
     pub fn mana_bar_position(&self, side: Side) -> (i16, i16) {
         let mana = self.factions[side.index()].mana;
         if mana >= MANA_THRESHOLDS[9] {
-            return (311, 87);
+            return (304, 80);
         }
-        let clamped_mana = mana.max(MANA_THRESHOLDS[0]);
+        if mana < MANA_THRESHOLDS[1] {
+            let clamped = mana.max(MANA_THRESHOLDS[0]);
+            let span = (MANA_THRESHOLDS[1] - MANA_THRESHOLDS[0]) as i64;
+            let step = (((clamped - MANA_THRESHOLDS[0]) as i64 * 2) / span).clamp(0, 2) as i16;
+            return (172 + step * 2, 14 + step);
+        }
         let mut i = 1usize;
-        while i < 9 && clamped_mana >= MANA_THRESHOLDS[i] {
+        while i < 9 && mana >= MANA_THRESHOLDS[i + 1] {
             i += 1;
         }
-        let lo = MANA_THRESHOLDS[i - 1];
-        let hi = MANA_THRESHOLDS[i];
-        let frac = (((clamped_mana - lo) as i64 * 8) / (hi - lo) as i64).clamp(0, 7) as i16;
-        let seg = (i - 1) as i16;
-        (144 + seg * 16 + frac * 2, seg * 8 + frac)
+        let lo = MANA_THRESHOLDS[i];
+        let hi = MANA_THRESHOLDS[i + 1];
+        let frac = (((mana - lo) as i64 * 8) / (hi - lo) as i64).clamp(0, 7) as i16;
+        let slot = (i + 1) as i16;
+        (144 + slot * 16 + frac * 2, slot * 8 + frac)
     }
 }
 
@@ -547,14 +553,25 @@ mod tests {
     #[test]
     fn mana_gauge_underflow_clamped() {
         let mut s = GameState::new_tutorial(WorldParams::default());
-        s.factions[0].mana = -250;
-        assert_eq!(s.mana_bar_position(Side::Good), (144, 0));
+        // Low / negative mana stays nestled on the brass start-cap (172, 14)..(174, 15).
         s.factions[0].mana = -1_000;
-        assert_eq!(s.mana_bar_position(Side::Good), (144, 0));
+        assert_eq!(s.mana_bar_position(Side::Good), (172, 14));
+        s.factions[0].mana = -250;
+        assert_eq!(s.mana_bar_position(Side::Good), (172, 14));
+        s.factions[0].mana = 0;
+        assert_eq!(s.mana_bar_position(Side::Good), (174, 15));
+        // Power thresholds align directly with each icon divider along the rail.
         s.factions[0].mana = 10;
-        assert_eq!(s.mana_bar_position(Side::Good), (160, 8));
+        assert_eq!(s.mana_bar_position(Side::Good), (176, 16));
+        s.factions[0].mana = 200;
+        assert_eq!(s.mana_bar_position(Side::Good), (192, 24));
+        s.factions[0].mana = 80_000;
+        assert_eq!(s.mana_bar_position(Side::Good), (288, 72));
+        // High mana caps cleanly inside the 320px frame at the end of the Armageddon rail.
+        s.factions[0].mana = 160_000;
+        assert_eq!(s.mana_bar_position(Side::Good), (304, 80));
         s.factions[0].mana = 200_000;
-        assert_eq!(s.mana_bar_position(Side::Good), (311, 87));
+        assert_eq!(s.mana_bar_position(Side::Good), (304, 80));
     }
 
     #[test]

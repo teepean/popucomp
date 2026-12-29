@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,9 @@ use pop_sim::types::{Command, GameOptions, PlayerPerm, Side};
 use pop_sim::GameState;
 
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_READ_BUF: usize = 65_536;
+const MAX_WRITE_BUF: usize = 65_536;
 
 pub type SideChannelBatch = (Vec<SubCmd7>, Vec<SubCmd8>, Vec<String>);
 
@@ -81,6 +83,7 @@ pub struct TcpLockstep {
     handshake_sent: bool,
     peer_eof: bool,
     read_buf: Vec<u8>,
+    write_buf: VecDeque<u8>,
     pending_handshake: Option<Handshake22>,
     pending_turns: VecDeque<TurnPacket5>,
     pending_sub7: VecDeque<SubCmd7>,
@@ -112,6 +115,7 @@ impl TcpLockstep {
             handshake_sent: false,
             peer_eof: false,
             read_buf: Vec::with_capacity(256),
+            write_buf: VecDeque::with_capacity(256),
             pending_handshake: None,
             pending_turns: VecDeque::new(),
             pending_sub7: VecDeque::new(),
@@ -122,7 +126,31 @@ impl TcpLockstep {
     }
 
     pub fn connect(addr: &str) -> Result<Self, NetError> {
-        let stream = TcpStream::connect(addr).map_err(NetError::Io)?;
+        Self::connect_with_timeout(addr, DEFAULT_CONNECT_TIMEOUT)
+    }
+
+    pub fn connect_with_timeout(addr: &str, timeout: Duration) -> Result<Self, NetError> {
+        let addrs: Vec<SocketAddr> = addr.to_socket_addrs().map_err(NetError::Io)?.collect();
+        if addrs.is_empty() {
+            return Err(NetError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no socket addresses resolved",
+            )));
+        }
+        let mut last_err = None;
+        let mut connected = None;
+        for sock_addr in addrs {
+            match TcpStream::connect_timeout(&sock_addr, timeout) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let stream = connected.ok_or_else(|| {
+            NetError::Io(last_err.unwrap_or_else(|| io::Error::other("connect failed")))
+        })?;
         configure_stream(&stream)?;
         let local_addr = stream.local_addr().ok();
         Ok(Self {
@@ -132,6 +160,7 @@ impl TcpLockstep {
             handshake_sent: false,
             peer_eof: false,
             read_buf: Vec::with_capacity(256),
+            write_buf: VecDeque::with_capacity(256),
             pending_handshake: None,
             pending_turns: VecDeque::new(),
             pending_sub7: VecDeque::new(),
@@ -147,6 +176,10 @@ impl TcpLockstep {
 
     pub fn is_connected(&self) -> bool {
         self.stream.is_some()
+    }
+
+    pub fn pending_write_len(&self) -> usize {
+        self.write_buf.len()
     }
 
     pub fn set_turn_timeout(&mut self, timeout: Duration) {
@@ -172,26 +205,27 @@ impl TcpLockstep {
         }
     }
 
-    fn write_all_bounded(&mut self, data: &[u8]) -> Result<(), NetError> {
+    /// Flushes queued outgoing bytes non-blockingly without sleeping.
+    pub fn flush_writes(&mut self) -> Result<(), NetError> {
+        if self.write_buf.is_empty() {
+            return Ok(());
+        }
         let Some(stream) = self.stream.as_mut() else {
             return Err(NetError::NotConnected);
         };
-        let deadline = Instant::now() + self.turn_timeout;
-        let mut written = 0usize;
-        while written < data.len() {
-            match stream.write(&data[written..]) {
+        while !self.write_buf.is_empty() {
+            let chunk = self.write_buf.as_slices().0;
+            match stream.write(chunk) {
                 Ok(0) => {
                     self.stream = None;
+                    self.peer_eof = true;
                     return Err(NetError::Disconnected);
                 }
-                Ok(n) => written += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return Err(NetError::Timeout);
-                    }
-                    thread::sleep(Duration::from_micros(250));
+                Ok(n) => {
+                    self.write_buf.drain(0..n);
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -202,6 +236,7 @@ impl TcpLockstep {
                     ) =>
                 {
                     self.stream = None;
+                    self.peer_eof = true;
                     return Err(NetError::Disconnected);
                 }
                 Err(e) => return Err(NetError::Io(e)),
@@ -211,8 +246,15 @@ impl TcpLockstep {
     }
 
     fn send_frame(&mut self, frame: &WireFrame) -> Result<(), NetError> {
+        if self.stream.is_none() {
+            return Err(NetError::NotConnected);
+        }
         let encoded = encode_frame(frame).map_err(NetError::Protocol)?;
-        self.write_all_bounded(&encoded)
+        if self.write_buf.len() + encoded.len() > MAX_WRITE_BUF {
+            return Err(NetError::Timeout);
+        }
+        self.write_buf.extend(encoded);
+        self.flush_writes()
     }
 
     fn poll_read_frames(&mut self) -> Result<(), NetError> {
@@ -300,6 +342,9 @@ impl TcpLockstep {
                     self.handshake_sent = true;
                 }
             }
+            if !self.write_buf.is_empty() {
+                self.flush_writes()?;
+            }
         }
         self.poll_read_frames()?;
         if let Some(h) = self.pending_handshake.take() {
@@ -316,6 +361,9 @@ impl TcpLockstep {
     }
 
     pub fn poll_turn(&mut self, expected_prng_seed: u16) -> Result<Option<TurnPacket5>, NetError> {
+        if self.stream.is_some() && !self.write_buf.is_empty() {
+            self.flush_writes()?;
+        }
         self.poll_read_frames()?;
         if let Some(pkt) = self.pending_turns.pop_front() {
             return match verify_turn_packet(&pkt, expected_prng_seed) {
@@ -376,6 +424,9 @@ impl TcpLockstep {
     }
 
     pub fn poll_side_channel(&mut self) -> Result<SideChannelBatch, NetError> {
+        if self.stream.is_some() && !self.write_buf.is_empty() {
+            self.flush_writes()?;
+        }
         self.poll_read_frames()?;
         let s7: Vec<_> = self.pending_sub7.drain(..).collect();
         let s8: Vec<_> = self.pending_sub8.drain(..).collect();
@@ -392,6 +443,7 @@ impl TcpLockstep {
         self.handshake_sent = false;
         self.peer_eof = false;
         self.read_buf.clear();
+        self.write_buf.clear();
         self.pending_handshake = None;
         self.pending_turns.clear();
         self.pending_sub7.clear();
@@ -400,9 +452,14 @@ impl TcpLockstep {
     }
 }
 
+/// Builds a 22-byte handshake frame from `state`.
+/// In OpenPopulous's `"OPOP"` v1 protocol (matching `ui.rs` `MP_SAVED_LAND`/`MP_THIS_LAND`),
+/// `use_saved == true` encodes `use_this_landscape = 1` (keep both peers' already-loaded
+/// saved landscape verified by `save_checksum`), while `use_saved == false` encodes `0`
+/// (generate a fresh map from the host's seed and player rules).
 pub fn handshake_from_state(
     state: &GameState,
-    use_this_landscape: bool,
+    use_saved: bool,
     save_checksum: u16,
 ) -> Handshake22 {
     let p = &state.players[state.local_side.index()];
@@ -413,7 +470,7 @@ pub fn handshake_from_state(
         aggression_inv: p.aggression_inv,
         options_flags: p.options_flags.bits() as i16,
         rate_inv: p.rate_inv,
-        use_this_landscape: i16::from(use_this_landscape),
+        use_this_landscape: i16::from(use_saved),
         world_idx: state.world_idx as i16,
         paint_mode: i16::from(state.paint_mode),
         no_checking: 0,
@@ -707,5 +764,92 @@ mod tests {
             "expected Desync, got {err2:?}"
         );
         assert_eq!(err2.banner(), "INCOMPATIBLE LANDSCAPE ERROR");
+    }
+
+    #[test]
+    fn tcp_nonblocking_buffered_writes_flush_cleanly() {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let listener = TcpListener::bind(bind_addr).expect("bind sink");
+        let port = listener.local_addr().expect("addr").port();
+
+        let mut client =
+            TcpLockstep::connect_with_timeout(&format!("127.0.0.1:{port}"), Duration::from_secs(1))
+                .expect("connect with timeout");
+        let (mut peer, _) = listener.accept().expect("accept");
+        peer.set_nonblocking(true).expect("peer nonblocking");
+
+        // Enqueue chat messages without reading on peer until kernel send buffer hits WouldBlock
+        // and bytes remain buffered in client.write_buf (never blocking/sleeping in send_chat).
+        let msg = "X".repeat(100);
+        let mut sent_count = 0usize;
+        let start = Instant::now();
+        for _ in 0..500 {
+            match client.send_chat(&msg) {
+                Ok(()) => {
+                    sent_count += 1;
+                    if client.pending_write_len() > 0 {
+                        break;
+                    }
+                }
+                Err(NetError::Timeout) => break,
+                Err(e) => panic!("unexpected send error: {e}"),
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "send_chat blocked");
+
+        // Also verify explicitly seeded partial write_buf flushes incrementally across polls.
+        let mut host_sock = TcpLockstep::connect_with_timeout(
+            &format!("127.0.0.1:{port}"),
+            Duration::from_secs(1),
+        )
+        .expect("connect2");
+        let (mut peer2, _) = listener.accept().expect("accept2");
+        peer2.set_nonblocking(true).expect("peer2 nonblocking");
+
+        let frame_a = encode_frame(&WireFrame::ChatMsg("ALPHA".into())).unwrap();
+        let frame_b = encode_frame(&WireFrame::ChatMsg("BETA".into())).unwrap();
+        host_sock.write_buf.extend(&frame_a[..4]);
+        host_sock.write_buf.extend(&frame_a[4..]);
+        host_sock.write_buf.extend(&frame_b);
+        assert_eq!(host_sock.pending_write_len(), frame_a.len() + frame_b.len());
+        host_sock.flush_writes().expect("flush");
+        assert_eq!(host_sock.pending_write_len(), 0);
+
+        // Drain both sockets and confirm every frame arrived intact.
+        let mut rx1 = Vec::new();
+        let mut scratch = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let expected_rx1 = sent_count * (8 + msg.len());
+        while rx1.len() < expected_rx1 && Instant::now() < deadline {
+            let _ = client.flush_writes();
+            match peer.read(&mut scratch) {
+                Ok(n) if n > 0 => rx1.extend_from_slice(&scratch[..n]),
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("peer read error: {e}"),
+            }
+        }
+        assert_eq!(client.pending_write_len(), 0);
+        assert_eq!(rx1.len(), expected_rx1);
+
+        let mut rx2 = Vec::new();
+        let expected_rx2 = frame_a.len() + frame_b.len();
+        while rx2.len() < expected_rx2 && Instant::now() < deadline {
+            match peer2.read(&mut scratch) {
+                Ok(n) if n > 0 => rx2.extend_from_slice(&scratch[..n]),
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("peer2 read error: {e}"),
+            }
+        }
+        let (d1, c1) = decode_frame(&rx2).expect("decode ALPHA");
+        let (d2, c2) = decode_frame(&rx2[c1..]).expect("decode BETA");
+        assert_eq!(d1, WireFrame::ChatMsg("ALPHA".into()));
+        assert_eq!(d2, WireFrame::ChatMsg("BETA".into()));
+        assert_eq!(c1 + c2, expected_rx2);
     }
 }

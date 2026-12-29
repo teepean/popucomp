@@ -22,13 +22,13 @@ use pop_assets::pack::{
     TilePref,
 };
 use pop_assets::planar::{clean_room_fallback_font, Palette};
-use pop_sim::ai::{flatten_settlement_step, HUMAN_FLATTEN_OFFSETS};
+use pop_sim::ai::HUMAN_FLATTEN_OFFSETS;
 use pop_sim::gam::{compute_gam_checksum, load_gam, save_dos_gam};
 use pop_sim::progression::{advance_conquest, compute_final_score};
 use pop_sim::protocol::{Handshake22, SubCmd7, SubCmd8, TurnPacket5};
 use pop_sim::types::{
-    Command, GameOptions, LevelRecord, PlayerConfig, Side, SimEvent, WorldParams, EF_SETTLEMENT,
-    ENTITY_CAP,
+    Command, GameOptions, LevelRecord, PlayerConfig, PlayerPerm, Side, SimEvent, WorldParams,
+    EF_SETTLEMENT, ENTITY_CAP, MAP_SIZE, TILE_COUNT, VERTEX_GRID,
 };
 use pop_sim::GameState;
 use sdl3::event::Event;
@@ -490,14 +490,81 @@ impl App {
         Ok(())
     }
 
+    fn disconnect_net_for_local_map(&mut self) -> bool {
+        self.local_cmd_queue.clear();
+        self.mp_auto_flatten_target = 0;
+        if let Some(mut session) = self.net.take() {
+            session.lockstep.close();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_handshake(
+        &mut self,
+        local_hs: Handshake22,
+        is_host: bool,
+        remote_hs: Handshake22,
+    ) -> Result<(), NetError> {
+        let local_saved = local_hs.use_this_landscape != 0;
+        let remote_saved = remote_hs.use_this_landscape != 0;
+        if local_saved != remote_saved {
+            return Err(NetError::HandshakeMismatch(String::from(
+                "landscape mode mismatch (saved vs fresh)",
+            )));
+        }
+
+        let local_side = if is_host {
+            Side::from_u8(local_hs.side.max(0) as u8)
+        } else {
+            Side::from_u8(remote_hs.side.max(0) as u8).opposite()
+        };
+
+        if local_saved {
+            if local_hs.save_checksum != remote_hs.save_checksum {
+                return Err(NetError::HandshakeMismatch(String::from(
+                    "save checksum mismatch",
+                )));
+            }
+            // Both peers verified identical saved landscapes: preserve loaded GameState on both.
+            self.state.local_side = local_side;
+            self.state.one_player = false;
+            self.state.players[0].is_ai = false;
+            self.state.players[1].is_ai = false;
+            self.state.paused = false;
+            return Ok(());
+        }
+
+        // Fresh map: host's Handshake22 is authoritative for map seed, world, and initial rules.
+        let auth_hs = if is_host { local_hs } else { remote_hs };
+        let world_idx = (auth_hs.world_idx.max(0) as usize) % self.worlds.len().max(1);
+        let world = self.worlds.get(world_idx).cloned().unwrap_or_default();
+        let player_cfg = PlayerConfig {
+            is_ai: false,
+            aggression_inv: auth_hs.aggression_inv.clamp(1, 10),
+            rate_inv: auth_hs.rate_inv.clamp(1, 10),
+            options_flags: PlayerPerm(auth_hs.options_flags as u16),
+            ..PlayerConfig::default()
+        };
+        let players = [player_cfg, player_cfg];
+        self.state = GameState::new_custom(
+            auth_hs.map_seed as u16,
+            world,
+            world_idx as u16,
+            local_side,
+            false,
+            GameOptions(auth_hs.game_options as u16),
+            players,
+        );
+        self.state.paint_mode = auth_hs.paint_mode != 0;
+        Ok(())
+    }
+
     fn handle_net_error(&mut self, err: NetError) {
         let banner = err.banner();
         eprintln!("net error: {err}");
-        if let Some(mut session) = self.net.take() {
-            session.lockstep.close();
-        }
-        self.local_cmd_queue.clear();
-        self.mp_auto_flatten_target = 0;
+        let _ = self.disconnect_net_for_local_map();
         self.state.switch_to_one_player();
         self.state.paused = true;
         self.set_banner(banner, BANNER_DURATION_SECS);
@@ -539,49 +606,9 @@ impl App {
         }
 
         if let Some((local_hs, is_host, remote_hs)) = handshake_completed {
-            if local_hs.use_this_landscape != 0
-                && remote_hs.use_this_landscape != 0
-                && local_hs.save_checksum != remote_hs.save_checksum
-            {
-                self.handle_net_error(NetError::HandshakeMismatch(String::from(
-                    "save checksum mismatch",
-                )));
+            if let Err(err) = self.apply_handshake(local_hs, is_host, remote_hs) {
+                self.handle_net_error(err);
                 return;
-            }
-            let auth_hs = if is_host { local_hs } else { remote_hs };
-            let local_side = if is_host {
-                Side::from_u8(local_hs.side.max(0) as u8)
-            } else {
-                Side::from_u8(remote_hs.side.max(0) as u8).opposite()
-            };
-            let world_idx = (auth_hs.world_idx.max(0) as usize) % self.worlds.len().max(1);
-            let world = self.worlds.get(world_idx).cloned().unwrap_or_default();
-            let players = [
-                PlayerConfig {
-                    is_ai: false,
-                    ..PlayerConfig::default()
-                },
-                PlayerConfig {
-                    is_ai: false,
-                    ..PlayerConfig::default()
-                },
-            ];
-            if auth_hs.use_this_landscape == 0 || !is_host {
-                self.state = GameState::new_custom(
-                    auth_hs.map_seed as u16,
-                    world,
-                    world_idx as u16,
-                    local_side,
-                    false,
-                    GameOptions(auth_hs.game_options as u16),
-                    players,
-                );
-                self.state.paint_mode = auth_hs.paint_mode != 0;
-            } else {
-                self.state.local_side = local_side;
-                self.state.one_player = false;
-                self.state.players[0].is_ai = false;
-                self.state.players[1].is_ai = false;
             }
             center_camera_on_start(&self.state, &mut self.hud_ui);
             self.set_banner("CONNECTED - 2P LOCKSTEP", 3.0);
@@ -611,35 +638,10 @@ impl App {
             return cmd;
         }
         if self.mp_auto_flatten_target != 0 && self.net.is_some() {
-            let tid = self.mp_auto_flatten_target as usize;
-            if tid == 0 || tid > ENTITY_CAP {
-                self.mp_auto_flatten_target = 0;
-            } else {
-                let e = self.state.entities[tid - 1];
-                if e.owner != self.state.local_side || e.flags != EF_SETTLEMENT {
-                    self.mp_auto_flatten_target = 0;
-                } else {
-                    let mut scratch_terrain = self.state.terrain.clone();
-                    let mut scratch_player = self.state.players[self.state.local_side.index()];
-                    scratch_player.cmd = 0;
-                    let done = flatten_settlement_step(
-                        &mut scratch_terrain,
-                        &mut scratch_player,
-                        self.state.game_options,
-                        e.tile_idx,
-                        &HUMAN_FLATTEN_OFFSETS,
-                    );
-                    if done {
-                        self.mp_auto_flatten_target = 0;
-                    } else if scratch_player.cmd != 0 {
-                        return Command::from_wire(
-                            scratch_player.cmd,
-                            scratch_player.arg1,
-                            scratch_player.arg2,
-                        );
-                    }
-                }
+            if let Some(cmd) = next_mp_auto_flatten_cmd(&self.state, self.mp_auto_flatten_target) {
+                return cmd;
             }
+            self.mp_auto_flatten_target = 0;
         }
         Command::None
     }
@@ -877,6 +879,7 @@ impl App {
                 conquest_id,
                 campaign,
             } => {
+                let _ = self.disconnect_net_for_local_map();
                 self.campaign = campaign;
                 self.conquest_mode = true;
                 let recs = campaign_records(&self.assets, campaign);
@@ -887,6 +890,10 @@ impl App {
                 center_camera_on_start(&self.state, &mut self.hud_ui);
             }
             UiAction::StartCustom { seed, world_idx } => {
+                let was_connected = self.disconnect_net_for_local_map();
+                if was_connected {
+                    self.state.switch_to_one_player();
+                }
                 self.conquest_mode = false;
                 let idx = (world_idx as usize) % self.worlds.len().max(1);
                 let world = self.worlds.get(idx).cloned().unwrap_or_default();
@@ -908,6 +915,10 @@ impl App {
                 center_camera_on_start(&self.state, &mut self.hud_ui);
             }
             UiAction::NextMap => {
+                let was_connected = self.disconnect_net_for_local_map();
+                if was_connected {
+                    self.state.switch_to_one_player();
+                }
                 if self.conquest_mode {
                     let (next_id, _) = advance_conquest(self.state.conquest_id, self.state.score);
                     let recs = campaign_records(&self.assets, self.campaign);
@@ -934,6 +945,10 @@ impl App {
                 center_camera_on_start(&self.state, &mut self.hud_ui);
             }
             UiAction::RestartMap | UiAction::TryAgain => {
+                let was_connected = self.disconnect_net_for_local_map();
+                if was_connected {
+                    self.state.switch_to_one_player();
+                }
                 if self.conquest_mode {
                     let recs = campaign_records(&self.assets, self.campaign);
                     self.state = GameState::new_conquest(
@@ -1012,7 +1027,11 @@ impl App {
                     load_gam(&b, &self.worlds).map_err(|e| e.to_string())
                 }) {
                     Ok(loaded) => {
+                        let was_connected = self.disconnect_net_for_local_map();
                         self.state = loaded;
+                        if was_connected || !self.state.one_player {
+                            self.state.switch_to_one_player();
+                        }
                         self.modal = None;
                         self.mode = AppMode::Playing;
                         center_camera_on_start(&self.state, &mut self.hud_ui);
@@ -1386,6 +1405,7 @@ impl App {
         let Some(vc) = self.victory.take() else {
             return;
         };
+        let _ = self.disconnect_net_for_local_map();
         if vc.conquered_all {
             self.intro = IntroController::new();
             self.mode = AppMode::Intro;
@@ -1522,6 +1542,65 @@ impl App {
             Err(e) => self.set_banner(format!("SHOT ERR: {e}"), 3.0),
         }
     }
+}
+
+/// Computes the next lockstep-safe `RaiseLand`/`LowerLand` command for 2P human auto-flatten.
+/// Skips `0x2f` rock tiles (which `Command::LowerLand` alone does not clear above sea level)
+/// and sea-level swamp/scorched tiles so 2P auto-flatten never loops indefinitely.
+fn next_mp_auto_flatten_cmd(state: &GameState, target_entity: u16) -> Option<Command> {
+    let tid = target_entity as usize;
+    if tid == 0 || tid > ENTITY_CAP {
+        return None;
+    }
+    let e = state.entities[tid - 1];
+    let local = state.local_side;
+    if e.owner != local
+        || e.flags != EF_SETTLEMENT
+        || !state.players[local.index()]
+            .options_flags
+            .contains(PlayerPerm::MODIFY_LAND)
+        || state.game_options.contains(GameOptions::CANNOT_BUILD)
+        || e.tile_idx as usize >= TILE_COUNT
+    {
+        return None;
+    }
+
+    let cx = (e.tile_idx & 63) as i16;
+    let cy = (e.tile_idx >> 6) as i16;
+    let target_h = state.terrain.heightmap[cy as usize * VERTEX_GRID + cx as usize];
+    let only_up = state.game_options.contains(GameOptions::ONLY_BUILD_UP);
+
+    for &(dx, dy) in &HUMAN_FLATTEN_OFFSETS {
+        let vx = cx + dx;
+        let vy = cy + dy;
+        if !(0..=64).contains(&vx) || !(0..=64).contains(&vy) {
+            continue;
+        }
+        let tile_terr = if vx < 64 && vy < 64 {
+            state.terrain.tile_terrain[vy as usize * MAP_SIZE + vx as usize]
+        } else {
+            0
+        };
+        if tile_terr == 0x2f {
+            continue;
+        }
+        let vh = state.terrain.heightmap[vy as usize * VERTEX_GRID + vx as usize];
+        if target_h > vh {
+            return Some(Command::RaiseLand {
+                x: vx as u8,
+                y: vy as u8,
+            });
+        }
+        if !only_up
+            && (vh > target_h || ((tile_terr == 0x35 || tile_terr == 0x42) && vh > 0))
+        {
+            return Some(Command::LowerLand {
+                x: vx as u8,
+                y: vy as u8,
+            });
+        }
+    }
+    None
 }
 
 fn scancode_to_intro_char(sc: Scancode) -> char {
@@ -1725,5 +1804,202 @@ fn main() {
     if let Err(e) = run_interactive(cli, assets, missing_assets) {
         eprintln!("fatal: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pop_sim::types::Entity;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn make_test_app() -> App {
+        let assets = missing_assets_fallback_pack(AssetDiagnostics::default());
+        let saves_dir =
+            std::env::temp_dir().join(format!("pop_app_main_test_{}", std::process::id()));
+        App::new(assets, saves_dir, AudioHandle::noop(), false)
+    }
+
+    fn attach_dummy_net(app: &mut App) {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let lockstep = TcpLockstep::host_addr(bind_addr).expect("bind dummy");
+        let local_hs = handshake_from_state(&app.state, false, 0);
+        app.state.one_player = false;
+        app.state.players[0].is_ai = false;
+        app.state.players[1].is_ai = false;
+        app.net = Some(NetSession {
+            lockstep,
+            is_host: true,
+            handshake_done: true,
+            local_hs,
+            pending_remote_cmd: None,
+            turn_sent_for_tick: false,
+            turn_wait_started: None,
+        });
+    }
+
+    #[test]
+    fn handshake_validates_fresh_and_saved_landscapes_and_propagates_rules() {
+        // 1. Fresh-map handshake propagates host's options_flags, aggression_inv, rate_inv.
+        let mut host = make_test_app();
+        let mut client = make_test_app();
+        let host_hs = Handshake22 {
+            side: Side::Evil as i16,
+            map_seed: 0x3344,
+            game_options: GameOptions::WATER_IS_FATAL.bits() as i16,
+            aggression_inv: 3,
+            options_flags: 0x0155,
+            rate_inv: 2,
+            use_this_landscape: 0,
+            world_idx: 0,
+            paint_mode: 1,
+            no_checking: 0,
+            save_checksum: 0,
+        };
+        let client_hs = Handshake22 {
+            side: Side::Good as i16,
+            map_seed: 0x1111,
+            game_options: 0,
+            aggression_inv: 9,
+            options_flags: 0x01ff,
+            rate_inv: 8,
+            use_this_landscape: 0,
+            world_idx: 0,
+            paint_mode: 0,
+            no_checking: 0,
+            save_checksum: 0,
+        };
+        host.apply_handshake(host_hs, true, client_hs)
+            .expect("host fresh handshake");
+        client
+            .apply_handshake(client_hs, false, host_hs)
+            .expect("client fresh handshake");
+        assert_eq!(host.state.map_seed, 0x3344);
+        assert_eq!(client.state.map_seed, 0x3344);
+        assert_eq!(host.state.prng.seed, client.state.prng.seed);
+        assert_eq!(host.state.terrain.heightmap, client.state.terrain.heightmap);
+        assert!(host.state.paint_mode);
+        assert!(client.state.paint_mode);
+        for p in &client.state.players {
+            assert_eq!(p.options_flags, PlayerPerm(0x0155));
+            assert_eq!(p.aggression_inv, 3);
+            assert_eq!(p.rate_inv, 2);
+            assert!(!p.is_ai);
+        }
+        assert_eq!(host.state.players[0].options_flags, PlayerPerm(0x0155));
+        assert_eq!(host.state.local_side, Side::Evil);
+        assert_eq!(client.state.local_side, Side::Good);
+
+        // 2. Mode mismatch (saved vs fresh) is rejected cleanly.
+        let mut mismatch_hs = client_hs;
+        mismatch_hs.use_this_landscape = 1;
+        assert!(matches!(
+            host.apply_handshake(host_hs, true, mismatch_hs),
+            Err(NetError::HandshakeMismatch(_))
+        ));
+
+        // 3. Saved-landscape handshake rejects checksum mismatch and preserves client's state when matching.
+        let mut saved_host = make_test_app();
+        let mut saved_client = make_test_app();
+        saved_host.state.terrain.heightmap[10 * VERTEX_GRID + 10] = 5;
+        saved_host.state.score = 12_345;
+        saved_client.state.terrain.heightmap[10 * VERTEX_GRID + 10] = 5;
+        saved_client.state.score = 12_345;
+        let expected_h = saved_client.state.terrain.heightmap;
+        let expected_seed = saved_client.state.prng.seed;
+        let csum = compute_gam_checksum(&saved_host.state, false);
+        let sh_hs = handshake_from_state(&saved_host.state, true, csum);
+        let sc_hs = handshake_from_state(&saved_client.state, true, csum);
+
+        let mut bad_sc_hs = sc_hs;
+        bad_sc_hs.save_checksum = bad_sc_hs.save_checksum.wrapping_add(1);
+        assert!(matches!(
+            saved_host.apply_handshake(sh_hs, true, bad_sc_hs),
+            Err(NetError::HandshakeMismatch(_))
+        ));
+
+        saved_host
+            .apply_handshake(sh_hs, true, sc_hs)
+            .expect("host saved handshake");
+        saved_client
+            .apply_handshake(sc_hs, false, sh_hs)
+            .expect("client saved handshake");
+        assert_eq!(saved_client.state.terrain.heightmap, expected_h);
+        assert_eq!(saved_client.state.score, 12_345);
+        assert_eq!(saved_client.state.prng.seed, expected_seed);
+        assert!(!saved_client.state.one_player);
+        assert!(!saved_client.state.players[0].is_ai);
+        assert!(!saved_client.state.players[1].is_ai);
+    }
+
+    #[test]
+    fn mp_auto_flatten_does_not_loop_on_0x2f_rock() {
+        let mut app = make_test_app();
+        attach_dummy_net(&mut app);
+        app.state.local_side = Side::Good;
+        app.state.terrain.clear();
+        for vy in 8..=13 {
+            for vx in 8..=13 {
+                app.state.terrain.heightmap[vy * VERTEX_GRID + vx] = 2;
+            }
+        }
+        app.state.terrain.compile_tiles(0, 0, 63, 63);
+        let tile = 10 * MAP_SIZE + 10;
+        app.state.entities[0] = Entity {
+            flags: EF_SETTLEMENT,
+            owner: Side::Good,
+            strength: 100,
+            tile_idx: tile as u16,
+            ..Entity::default()
+        };
+        app.state.terrain.tile_entity[tile] = 1;
+        app.state.entity_count = 1;
+        // Place a 0x2f rock at offset (-1, -1) with a higher height to ensure it is skipped, not looped.
+        let rock_tile = 9 * MAP_SIZE + 9;
+        app.state.terrain.tile_terrain[rock_tile] = 0x2f;
+        app.state.terrain.heightmap[9 * VERTEX_GRID + 9] = 4;
+
+        app.mp_auto_flatten_target = 1;
+        let cmd = app.next_local_command();
+        assert_eq!(cmd, Command::None);
+        assert_eq!(app.mp_auto_flatten_target, 0);
+        // Also ensure rock tile was not mutated.
+        assert_eq!(app.state.terrain.tile_terrain[rock_tile], 0x2f);
+        let _ = app.disconnect_net_for_local_map();
+    }
+
+    #[test]
+    fn map_replacement_actions_disconnect_active_net_session() {
+        let mut app = make_test_app();
+        let save_dir = app.saves_dir.clone();
+        fs::create_dir_all(&save_dir).expect("mkdir saves");
+        let gam_bytes = save_dos_gam(&app.state);
+        fs::write(save_dir.join("TEST.GAM"), &gam_bytes).expect("write gam");
+
+        let actions = [
+            UiAction::StartConquest {
+                conquest_id: 0,
+                campaign: Campaign::Original,
+            },
+            UiAction::StartCustom {
+                seed: 0x2222,
+                world_idx: 0,
+            },
+            UiAction::NextMap,
+            UiAction::RestartMap,
+            UiAction::TryAgain,
+            UiAction::LoadGame {
+                name: String::from("TEST.GAM"),
+            },
+        ];
+
+        for action in actions {
+            attach_dummy_net(&mut app);
+            assert!(app.net.is_some());
+            app.handle_ui_action(action);
+            assert!(app.net.is_none(), "expected net closed after map transition");
+            assert!(app.state.one_player, "expected one_player after map transition");
+        }
+        let _ = fs::remove_dir_all(&save_dir);
     }
 }

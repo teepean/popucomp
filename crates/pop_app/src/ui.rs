@@ -320,7 +320,23 @@ pub fn validate_save_filename(raw: &str) -> Result<String, GamError> {
     }
 }
 
-/// Word-wraps ASCII text to at most `cols` columns per line.
+fn char_prefix(s: &str, max_chars: usize) -> &str {
+    s.char_indices()
+        .nth(max_chars)
+        .map_or(s, |(idx, _)| &s[..idx])
+}
+
+fn char_suffix(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    s.char_indices()
+        .rev()
+        .nth(max_chars - 1)
+        .map_or(s, |(idx, _)| &s[idx..])
+}
+
+/// Word-wraps text to at most `cols` Unicode scalar values per line without splitting UTF-8 codepoints.
 pub fn wrap_text(text: &str, cols: usize) -> Vec<String> {
     if cols == 0 {
         return Vec::new();
@@ -332,26 +348,33 @@ pub fn wrap_text(text: &str, cols: usize) -> Vec<String> {
             continue;
         }
         let mut cur = String::new();
+        let mut cur_chars = 0usize;
         for word in para.split_whitespace() {
+            let word_chars = word.chars().count();
             if cur.is_empty() {
                 let mut rest = word;
-                while rest.len() > cols {
-                    out.push(rest[..cols].to_string());
-                    rest = &rest[cols..];
+                while rest.chars().count() > cols {
+                    let chunk = char_prefix(rest, cols);
+                    out.push(chunk.to_string());
+                    rest = &rest[chunk.len()..];
                 }
                 cur.push_str(rest);
-            } else if cur.len() + 1 + word.len() <= cols {
+                cur_chars = rest.chars().count();
+            } else if cur_chars + 1 + word_chars <= cols {
                 cur.push(' ');
                 cur.push_str(word);
+                cur_chars += 1 + word_chars;
             } else {
                 out.push(cur);
                 cur = String::new();
                 let mut rest = word;
-                while rest.len() > cols {
-                    out.push(rest[..cols].to_string());
-                    rest = &rest[cols..];
+                while rest.chars().count() > cols {
+                    let chunk = char_prefix(rest, cols);
+                    out.push(chunk.to_string());
+                    rest = &rest[chunk.len()..];
                 }
                 cur.push_str(rest);
+                cur_chars = rest.chars().count();
             }
         }
         if !cur.is_empty() {
@@ -641,11 +664,9 @@ fn handle_game_setup(
         state.paint_mode = true;
         UiAction::TogglePaintMode
     } else if SETUP_GOOD.contains(x, y) {
-        state.local_side = Side::Good;
-        UiAction::SetLocalSide(Side::Good)
+        set_local_side(state, Side::Good)
     } else if SETUP_EVIL.contains(x, y) {
-        state.local_side = Side::Evil;
-        UiAction::SetLocalSide(Side::Evil)
+        set_local_side(state, Side::Evil)
     } else if SETUP_HUMAN_VS_AI.contains(x, y) {
         let local = state.local_side.index();
         let enemy = state.local_side.opposite().index();
@@ -687,6 +708,15 @@ fn handle_game_setup(
     } else {
         UiAction::None
     }
+}
+
+fn set_local_side(state: &mut GameState, new_side: Side) -> UiAction {
+    state.local_side = new_side;
+    if state.one_player && !(state.players[0].is_ai && state.players[1].is_ai) {
+        state.players[new_side.index()].is_ai = false;
+        state.players[new_side.opposite().index()].is_ai = true;
+    }
+    UiAction::SetLocalSide(new_side)
 }
 
 fn handle_game_options(read_only: bool, event: UiEvent, state: &mut GameState) -> UiAction {
@@ -1249,10 +1279,10 @@ fn draw_centered_text(fb: &mut Framebuffer, font: &[Surface], y: i32, text: &str
 fn draw_input_box(fb: &mut Framebuffer, font: &[Surface], rect: Rect, text: &str, max_chars: usize) {
     fb.draw_rect(rect.x, rect.y, rect.w, rect.h, 0);
     fb.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, 4);
-    let shown = if text.len() >= max_chars {
-        &text[text.len() - max_chars + 1..]
+    let shown = if max_chars <= 1 {
+        ""
     } else {
-        text
+        char_suffix(text, max_chars - 1)
     };
     let display = format!("{shown}_");
     fb.draw_text(font, rect.x + 4, rect.y + (rect.h - 8) / 2, &display, Some(10));
@@ -1555,7 +1585,7 @@ fn render_save_load(
             if selected {
                 fb.draw_rect(SL_LIST.x + 1, y - 1, SL_LIST.w - 2, 10, 3);
             }
-            let shown = &name[..name.len().min(26)];
+            let shown = char_prefix(name, 26);
             fb.draw_text(font, SL_LIST.x + 4, y, shown, Some(if selected { 10 } else { 5 }));
         }
     }
@@ -1988,5 +2018,109 @@ mod tests {
         for dlg in &dialogs {
             dlg.render(&mut fb, &state, &assets);
         }
+    }
+
+    #[test]
+    fn multibyte_utf8_rendering_and_wrapping_never_panic() {
+        let assets = synthetic_ui_assets(false);
+        let state = test_state();
+        let mut fb = Framebuffer::new(assets.gameplay_palette.clone());
+
+        // Long multi-byte UTF-8 filename crossing both 26-char prefix and 28-char suffix boundaries.
+        let utf8_name = "äöüß_日本語_savegame_file_éèê_0123456789.gam";
+        assert!(utf8_name.chars().count() > 30);
+        let sl = ModalDialog::SaveLoad {
+            saving: false,
+            input: utf8_name.to_string(),
+            files: vec![utf8_name.to_string()],
+            scroll: 0,
+            error: None,
+        };
+        sl.render(&mut fb, &state, &assets);
+
+        // Input box suffix slicing with multi-byte chars at exact boundary.
+        let font = clean_room_fallback_font();
+        draw_input_box(&mut fb, &font, SL_INPUT, utf8_name, 10);
+        assert_eq!(char_suffix("aéîöü", 3), "îöü");
+        assert_eq!(char_prefix("aéîöü", 3), "aéî");
+
+        // wrap_text splits long multi-byte words on char boundaries.
+        let wrapped = wrap_text(&"é".repeat(35), 10);
+        assert_eq!(wrapped.len(), 4);
+        assert_eq!(wrapped[0].chars().count(), 10);
+        assert_eq!(wrapped[3].chars().count(), 5);
+        let missing = ModalDialog::missing_assets(format!("/home/tëst/{}", "日".repeat(40)));
+        missing.render(&mut fb, &state, &assets);
+    }
+
+    #[test]
+    fn game_setup_side_switch_swaps_ai_flags_in_1p_human_vs_ai_only() {
+        let assets = synthetic_ui_assets(false);
+        let mut state = test_state();
+        let mut setup = ModalDialog::game_setup(false);
+
+        // Enter 1P Human-vs-AI as Good.
+        let _ = setup.handle_event(
+            UiEvent::MouseDown {
+                x: SETUP_ONE_PLAYER.x as i16 + 4,
+                y: SETUP_ONE_PLAYER.y as i16 + 4,
+                button: MouseButton::Left,
+            },
+            &mut state,
+            &assets,
+        );
+        assert!(state.one_player);
+        assert!(!state.players[Side::Good.index()].is_ai);
+        assert!(state.players[Side::Evil.index()].is_ai);
+
+        // Switching to Evil keeps Evil human and sets Good AI.
+        let act = setup.handle_event(
+            UiEvent::MouseDown {
+                x: SETUP_EVIL.x as i16 + 4,
+                y: SETUP_EVIL.y as i16 + 4,
+                button: MouseButton::Left,
+            },
+            &mut state,
+            &assets,
+        );
+        assert_eq!(act, UiAction::SetLocalSide(Side::Evil));
+        assert_eq!(state.local_side, Side::Evil);
+        assert!(state.players[Side::Good.index()].is_ai);
+        assert!(!state.players[Side::Evil.index()].is_ai);
+
+        // Switching back to Good restores Good human and Evil AI.
+        let _ = setup.handle_event(
+            UiEvent::MouseDown {
+                x: SETUP_GOOD.x as i16 + 4,
+                y: SETUP_GOOD.y as i16 + 4,
+                button: MouseButton::Left,
+            },
+            &mut state,
+            &assets,
+        );
+        assert!(!state.players[Side::Good.index()].is_ai);
+        assert!(state.players[Side::Evil.index()].is_ai);
+
+        // AI-vs-AI stays both AI when switching side.
+        let _ = setup.handle_event(
+            UiEvent::MouseDown {
+                x: SETUP_AI_VS_AI.x as i16 + 4,
+                y: SETUP_AI_VS_AI.y as i16 + 4,
+                button: MouseButton::Left,
+            },
+            &mut state,
+            &assets,
+        );
+        let _ = setup.handle_event(
+            UiEvent::MouseDown {
+                x: SETUP_EVIL.x as i16 + 4,
+                y: SETUP_EVIL.y as i16 + 4,
+                button: MouseButton::Left,
+            },
+            &mut state,
+            &assets,
+        );
+        assert!(state.players[Side::Good.index()].is_ai);
+        assert!(state.players[Side::Evil.index()].is_ai);
     }
 }

@@ -217,7 +217,7 @@ impl IntroController {
                     }
                 }
                 DioramaStage::BannerDrop { y, vel, hold_ticks } => {
-                    if step_bounce(y, vel) {
+                    if *hold_ticks > 0 || step_bounce(y, vel) {
                         *hold_ticks = hold_ticks.saturating_add(1);
                         if *hold_ticks >= BANNER_HOLD_TICKS {
                             let ey = [0xa0i16; 18];
@@ -431,7 +431,7 @@ impl IntroController {
 }
 
 /// Applies one frame of discrete gravity (`+1 px/frame²`) and 50% bounce damping (`v = -(v/2)`).
-/// Returns `true` when every piece has settled (`vel[i] == 0`).
+/// Returns `true` only when every piece has settled at rest (`y[i] == 0 && vel[i] == 0`).
 pub(crate) fn step_bounce(y: &mut [i16], vel: &mut [i16]) -> bool {
     let mut active = false;
     for (yi, vi) in y.iter_mut().zip(vel.iter_mut()) {
@@ -441,7 +441,7 @@ pub(crate) fn step_bounce(y: &mut [i16], vel: &mut [i16]) -> bool {
             *yi = 0;
             *vi = -(*vi / 2);
         }
-        if *vi != 0 {
+        if *yi != 0 || *vi != 0 {
             active = true;
         }
     }
@@ -1195,5 +1195,59 @@ mod tests {
         }
         ctrl.render(&mut fb, &assets, None);
         assert!(fb.pixels.iter().any(|&p| p != 0));
+    }
+
+    #[test]
+    fn step_bounce_waits_past_apex_and_banner_drop_holds_cleanly() {
+        // Rebounding piece reaches apex (y = 1, vel = 0) mid-air and must NOT report settled yet;
+        // it continues falling, hits the floor, rebounds once, and settles only at (y = 0, vel = 0).
+        let mut y = [0i16];
+        let mut vel = [-2i16];
+        assert!(!step_bounce(&mut y, &mut vel));
+        assert_eq!((y[0], vel[0]), (1, -1));
+        assert!(!step_bounce(&mut y, &mut vel));
+        assert_eq!((y[0], vel[0]), (1, 0));
+        assert!(!step_bounce(&mut y, &mut vel));
+        assert_eq!((y[0], vel[0]), (0, 1));
+        assert!(!step_bounce(&mut y, &mut vel));
+        assert_eq!((y[0], vel[0]), (0, -1));
+        assert!(step_bounce(&mut y, &mut vel));
+        assert_eq!((y[0], vel[0]), (0, 0));
+
+        // BannerDrop holds cleanly for exactly BANNER_HOLD_TICKS without re-stepping bounce.
+        let assets = synthetic_intro_assets();
+        let intro = assets.presentation.intro.as_ref().unwrap();
+        let mut ctrl = IntroController {
+            phase: IntroPhase::Diorama(Box::new(DioramaStage::BannerDrop {
+                y: [0; 18],
+                vel: [0; 18],
+                hold_ticks: 0,
+            })),
+            pending_music: None,
+            prng_state: 1,
+        };
+        for expected_hold in 1..BANNER_HOLD_TICKS {
+            ctrl.tick_diorama(intro);
+            match &ctrl.phase {
+                IntroPhase::Diorama(stage) => match stage.as_ref() {
+                    DioramaStage::BannerDrop { y, vel, hold_ticks } => {
+                        assert_eq!(*hold_ticks, expected_hold);
+                        assert_eq!(*y, [0; 18]);
+                        assert_eq!(*vel, [0; 18]);
+                    }
+                    other => panic!("expected BannerDrop during hold, got {other:?}"),
+                },
+                _ => panic!("expected Diorama during hold"),
+            }
+        }
+        // Final hold tick transitions to BannerExit starting at y = 160.
+        ctrl.tick_diorama(intro);
+        match &ctrl.phase {
+            IntroPhase::Diorama(stage) => match stage.as_ref() {
+                DioramaStage::BannerExit { y, .. } => assert_eq!(*y, [0xa0; 18]),
+                other => panic!("expected BannerExit after hold, got {other:?}"),
+            },
+            _ => panic!("expected Diorama"),
+        }
     }
 }

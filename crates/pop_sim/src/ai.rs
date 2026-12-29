@@ -183,6 +183,41 @@ fn disaster_target_coords(state: &GameState, side: Side) -> Option<(u8, u8)> {
     Some((tx.saturating_sub(3), ty.saturating_sub(3)))
 }
 
+fn maybe_move_ai_magnet(state: &mut GameState, side: Side, target_tile: u16) {
+    let s = side.index();
+    if state.players[s].ai_lockout
+        || state.players[s].cmd != 0
+        || state.factions[s].mana < MANA_THRESHOLDS[2]
+    {
+        return;
+    }
+    if state.factions[s].magnet_tile == target_tile {
+        state.players[s].ai_magnet_target = target_tile;
+        state.players[s].ai_magnet_hold = 2;
+        return;
+    }
+    if state.players[s].ai_magnet_target != target_tile {
+        state.players[s].ai_magnet_target = target_tile;
+        state.players[s].ai_magnet_hold = 2;
+    }
+    if state.players[s].ai_magnet_hold > 0 {
+        state.players[s].ai_magnet_hold -= 1;
+        let seed = state.prng.seed;
+        emit_cmd(
+            &mut state.players[s],
+            Command::MoveMagnet {
+                x: (target_tile & 63) as u8,
+                y: (target_tile >> 6) as u8,
+            },
+            seed,
+            true,
+        );
+    } else {
+        // Hold window expired without moving magnet (e.g. failed MoveMagnet); reset for retry.
+        state.players[s].ai_magnet_hold = 2;
+    }
+}
+
 fn plan_magnet_and_mode(state: &mut GameState, side: Side) {
     let s = side.index();
     let opp = side.opposite();
@@ -208,29 +243,9 @@ fn plan_magnet_and_mode(state: &mut GameState, side: Side) {
     if own_str < 6_000 {
         state.factions[s].behavior_mode = 0;
         let newest_id = state.players[s].own_newest_town;
-        if newest_id != 0
-            && newest_id as usize <= ENTITY_CAP
-            && !state.players[s].ai_lockout
-            && state.players[s].cmd == 0
-            && state.factions[s].mana >= MANA_THRESHOLDS[2]
-        {
+        if newest_id != 0 && newest_id as usize <= ENTITY_CAP {
             let target_tile = state.entities[newest_id as usize - 1].tile_idx;
-            if state.factions[s].magnet_tile == target_tile {
-                state.players[s].ai_magnet_hold = 2;
-            } else if state.players[s].ai_magnet_hold > 0 {
-                state.players[s].ai_magnet_target = target_tile;
-                state.players[s].ai_magnet_hold -= 1;
-                let seed = state.prng.seed;
-                emit_cmd(
-                    &mut state.players[s],
-                    Command::MoveMagnet {
-                        x: (target_tile & 63) as u8,
-                        y: (target_tile >> 6) as u8,
-                    },
-                    seed,
-                    true,
-                );
-            }
+            maybe_move_ai_magnet(state, side, target_tile);
         }
         return;
     }
@@ -256,27 +271,7 @@ fn plan_magnet_and_mode(state: &mut GameState, side: Side) {
     };
 
     if let Some(target_tile) = crusade_target {
-        if !state.players[s].ai_lockout
-            && state.players[s].cmd == 0
-            && state.factions[s].mana >= MANA_THRESHOLDS[2]
-        {
-            if state.factions[s].magnet_tile == target_tile {
-                state.players[s].ai_magnet_hold = 2;
-            } else if state.players[s].ai_magnet_hold > 0 {
-                state.players[s].ai_magnet_target = target_tile;
-                state.players[s].ai_magnet_hold -= 1;
-                let seed = state.prng.seed;
-                emit_cmd(
-                    &mut state.players[s],
-                    Command::MoveMagnet {
-                        x: (target_tile & 63) as u8,
-                        y: (target_tile >> 6) as u8,
-                    },
-                    seed,
-                    true,
-                );
-            }
-        }
+        maybe_move_ai_magnet(state, side, target_tile);
     }
 }
 
@@ -702,5 +697,98 @@ mod tests {
         terrain.tile_entity[target_tile] = 1;
         assert_eq!(pick_auto_flatten_settlement(&terrain, &entities, Side::Good, 20, 20), 1);
         assert_eq!(pick_auto_flatten_settlement(&terrain, &entities, Side::Evil, 20, 20), 0);
+    }
+
+    #[test]
+    fn ai_magnet_hold_recovers_after_target_shifts_and_failed_moves() {
+        let players = [
+            PlayerConfig {
+                is_ai: false,
+                options_flags: PlayerPerm::ALL,
+                aggression_inv: 10,
+                rate_inv: 1,
+                ..PlayerConfig::default()
+            },
+            PlayerConfig {
+                is_ai: true,
+                options_flags: PlayerPerm::ATTACK_TOWNS | PlayerPerm::MODIFY_LAND,
+                aggression_inv: 10,
+                rate_inv: 1,
+                ..PlayerConfig::default()
+            },
+        ];
+        let mut state = GameState::new_custom(
+            0x0202,
+            WorldParams::default(),
+            0,
+            Side::Good,
+            true,
+            GameOptions::default(),
+            players,
+        );
+        let e = Side::Evil.index();
+        state.tick_count = 50; // outside expand window
+        state.players[e].town_count = 40; // past expand threshold
+        state.factions[e].mana = 1_000;
+        state.factions[e].magnet_tile = (5 * MAP_SIZE + 5) as u16;
+        state.entities[0] = Entity {
+            flags: EF_WALKER,
+            owner: Side::Evil,
+            strength: 500,
+            tile_idx: (10 * MAP_SIZE + 10) as u16,
+            ..Entity::default()
+        };
+        state.entities[1] = Entity {
+            flags: EF_SETTLEMENT,
+            owner: Side::Evil,
+            strength: 200,
+            tile_idx: (12 * MAP_SIZE + 15) as u16,
+            ..Entity::default()
+        };
+        state.entities[2] = Entity {
+            flags: EF_SETTLEMENT,
+            owner: Side::Evil,
+            strength: 200,
+            tile_idx: (20 * MAP_SIZE + 25) as u16,
+            ..Entity::default()
+        };
+        state.entities[3] = Entity {
+            flags: EF_SETTLEMENT,
+            owner: Side::Evil,
+            strength: 200,
+            tile_idx: (30 * MAP_SIZE + 35) as u16,
+            ..Entity::default()
+        };
+        state.entity_count = 4;
+        state.factions[e].leader_idx = 1;
+
+        // Target shifts three times without magnet ever arriving; AI must keep emitting cmd = 5.
+        for (slot, (tx, ty)) in [(2u16, (15u8, 12u8)), (3, (25, 20)), (4, (35, 30))] {
+            state.players[e].own_newest_town = slot;
+            state.players[e].cmd = 0;
+            state.players[e].ai_lockout = false;
+            plan_ai_turn(&mut state, Side::Evil);
+            assert_eq!(state.players[e].cmd, 5);
+            assert_eq!((state.players[e].arg1, state.players[e].arg2), (tx, ty));
+        }
+
+        // Same target failing MoveMagnet repeatedly (e.g. leader dies mid-move): hold expires,
+        // resets to 2, and AI retries emitting cmd = 5 rather than latching permanently at 0.
+        state.players[e].cmd = 0;
+        state.players[e].ai_lockout = false;
+        plan_ai_turn(&mut state, Side::Evil); // hold 1 -> 0, emits MoveMagnet
+        assert_eq!(state.players[e].cmd, 5);
+        assert_eq!(state.players[e].ai_magnet_hold, 0);
+
+        state.players[e].cmd = 0;
+        state.players[e].ai_lockout = false;
+        plan_ai_turn(&mut state, Side::Evil); // hold 0 -> resets to 2
+        assert_eq!(state.players[e].ai_magnet_hold, 2);
+
+        state.players[e].cmd = 0;
+        state.players[e].ai_lockout = false;
+        plan_ai_turn(&mut state, Side::Evil); // retries MoveMagnet!
+        assert_eq!(state.players[e].cmd, 5);
+        assert_eq!((state.players[e].arg1, state.players[e].arg2), (35, 30));
     }
 }

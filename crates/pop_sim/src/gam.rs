@@ -22,6 +22,7 @@ pub enum GamError {
     InvalidSize(usize),
     BadMagic(u32),
     InvalidSaveName(String),
+    InvalidData(String),
 }
 
 impl fmt::Display for GamError {
@@ -34,6 +35,7 @@ impl fmt::Display for GamError {
             Self::InvalidSize(actual) => write!(f, "invalid .GAM size: {actual} bytes"),
             Self::BadMagic(magic) => write!(f, "unrecognized .GAM magic: 0x{magic:08x}"),
             Self::InvalidSaveName(name) => write!(f, "invalid save name: {name:?}"),
+            Self::InvalidData(msg) => write!(f, "invalid .GAM data: {msg}"),
         }
     }
 }
@@ -274,8 +276,14 @@ pub fn load_gam(bytes: &[u8], worlds: &[WorldParams]) -> Result<GameState, GamEr
 
     let mut off = 4usize;
     let mut terrain = TerrainGrid::new();
-    for h in terrain.heightmap.iter_mut().take(VERTEX_COUNT) {
-        *h = read_i16(bytes, &mut off, be);
+    for (i, h) in terrain.heightmap.iter_mut().take(VERTEX_COUNT).enumerate() {
+        let v = read_i16(bytes, &mut off, be);
+        if !(0..=8).contains(&v) {
+            return Err(GamError::InvalidData(format!(
+                "heightmap[{i}]={v} out of range 0..=8"
+            )));
+        }
+        *h = v;
     }
     terrain
         .tile_height
@@ -293,11 +301,30 @@ pub fn load_gam(bytes: &[u8], worlds: &[WorldParams]) -> Result<GameState, GamEr
         .tile_entity
         .copy_from_slice(&bytes[off..off + TILE_COUNT]);
     off += TILE_COUNT;
+    for (i, &occ) in terrain.tile_entity.iter().enumerate() {
+        if (occ as usize) > TOTAL_ENTITY_SLOTS {
+            return Err(GamError::InvalidData(format!(
+                "tile_entity[{i}]={occ} exceeds {TOTAL_ENTITY_SLOTS}"
+            )));
+        }
+    }
 
     let mut factions = [FactionStats::default(), FactionStats::default()];
-    for f in &mut factions {
+    for (s, f) in factions.iter_mut().enumerate() {
         f.leader_idx = read_u16(bytes, &mut off, be);
+        if (f.leader_idx as usize) > ENTITY_CAP {
+            return Err(GamError::InvalidData(format!(
+                "factions[{s}].leader_idx={} exceeds {ENTITY_CAP}",
+                f.leader_idx
+            )));
+        }
         f.magnet_tile = read_u16(bytes, &mut off, be);
+        if (f.magnet_tile as usize) >= TILE_COUNT {
+            return Err(GamError::InvalidData(format!(
+                "factions[{s}].magnet_tile={} out of range 0..{TILE_COUNT}",
+                f.magnet_tile
+            )));
+        }
         f.behavior_mode = (read_i16(bytes, &mut off, be).clamp(0, 3)) as u8;
         f.town_count = read_i16(bytes, &mut off, be);
         f.total_pop_hp = read_i32(bytes, &mut off, be);
@@ -335,6 +362,20 @@ pub fn load_gam(bytes: &[u8], worlds: &[WorldParams]) -> Result<GameState, GamEr
             off += 14;
             ktarget != 0
         };
+        if e.flags != 0 {
+            if (e.tile_idx as usize) >= TILE_COUNT {
+                return Err(GamError::InvalidData(format!(
+                    "entities[{i}].tile_idx={} out of range 0..{TILE_COUNT}",
+                    e.tile_idx
+                )));
+            }
+            if (e.spawned_from_tile as usize) >= TILE_COUNT {
+                return Err(GamError::InvalidData(format!(
+                    "entities[{i}].spawned_from_tile={} out of range 0..{TILE_COUNT}",
+                    e.spawned_from_tile
+                )));
+            }
+        }
         if i < ENTITY_CAP {
             if e.flags != 0 {
                 entity_count = (i + 1) as u16;
@@ -571,5 +612,69 @@ mod tests {
         assert!(sanitize_save_name("bad\0name").is_err());
         assert!(sanitize_save_name("bad\nname").is_err());
         assert_eq!(sanitize_save_name("SAVE01.GAM").unwrap(), "SAVE01.GAM");
+    }
+
+    #[test]
+    fn gam_rejects_out_of_range_indices_and_heights() {
+        let s = GameState::new_tutorial(WorldParams::default());
+        let base = save_dos_gam(&s);
+        let worlds = [WorldParams::default()];
+
+        // factions[0].leader_idx = 500 (at 0x6106).
+        let mut bad_leader = base.clone();
+        bad_leader[0x6106..0x6108].copy_from_slice(&500u16.to_le_bytes());
+        assert!(matches!(
+            load_gam(&bad_leader, &worlds),
+            Err(GamError::InvalidData(_))
+        ));
+
+        // factions[0].magnet_tile = TILE_COUNT (at 0x6108).
+        let mut bad_magnet = base.clone();
+        bad_magnet[0x6108..0x610a].copy_from_slice(&(TILE_COUNT as u16).to_le_bytes());
+        assert!(matches!(
+            load_gam(&bad_magnet, &worlds),
+            Err(GamError::InvalidData(_))
+        ));
+
+        // Active entity 0 tile_idx = TILE_COUNT (at 0x6126 + 8).
+        let mut bad_ent_tile = base.clone();
+        bad_ent_tile[0x6126] = EF_WALKER;
+        bad_ent_tile[0x6126 + 8..0x6126 + 10].copy_from_slice(&(TILE_COUNT as u16).to_le_bytes());
+        assert!(matches!(
+            load_gam(&bad_ent_tile, &worlds),
+            Err(GamError::InvalidData(_))
+        ));
+
+        // Active entity 0 spawned_from_tile = TILE_COUNT (at 0x6126 + 14).
+        let mut bad_spawn = base.clone();
+        bad_spawn[0x6126] = EF_WALKER;
+        bad_spawn[0x6126 + 8..0x6126 + 10].copy_from_slice(&10u16.to_le_bytes());
+        bad_spawn[0x6126 + 14..0x6126 + 16].copy_from_slice(&(TILE_COUNT as u16).to_le_bytes());
+        assert!(matches!(
+            load_gam(&bad_spawn, &worlds),
+            Err(GamError::InvalidData(_))
+        ));
+
+        // heightmap[0] = 9 and -1 (at 0x0004).
+        let mut bad_h_hi = base.clone();
+        bad_h_hi[4..6].copy_from_slice(&9i16.to_le_bytes());
+        assert!(matches!(
+            load_gam(&bad_h_hi, &worlds),
+            Err(GamError::InvalidData(_))
+        ));
+        let mut bad_h_lo = base.clone();
+        bad_h_lo[4..6].copy_from_slice(&(-1i16).to_le_bytes());
+        assert!(matches!(
+            load_gam(&bad_h_lo, &worlds),
+            Err(GamError::InvalidData(_))
+        ));
+
+        // tile_entity[0] = TOTAL_ENTITY_SLOTS + 1 (at 0x5106).
+        let mut bad_te = base;
+        bad_te[0x5106] = (TOTAL_ENTITY_SLOTS + 1) as u8;
+        assert!(matches!(
+            load_gam(&bad_te, &worlds),
+            Err(GamError::InvalidData(_))
+        ));
     }
 }

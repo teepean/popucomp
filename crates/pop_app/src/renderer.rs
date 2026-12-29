@@ -578,15 +578,27 @@ impl Renderer {
 
                 let is_knight = e.knight_target != 0 && (e.flags & EF_RUINS) == 0;
                 let (dx_step, dy_step, dir_off) = move_dir_info(e.move_delta);
-                let is_moving = (e.flags & (EF_WALKER | EF_DROWN)) != 0
-                    && (e.flags & (EF_SETTLEMENT | EF_BATTLE | EF_BLOCKED | EF_STUCK | EF_RUINS | EF_CHEER)) == 0;
-                let (ex, ey) = if is_moving {
-                    let step = (e.anim_state & 7) as i32;
-                    let h1 = offset_tile(t as u16, e.move_delta as i16)
-                        .map_or(h, |dest_t| state.terrain.tile_height[dest_t] as i32);
+                let is_stationary_special = (e.flags
+                    & (EF_SETTLEMENT | EF_BATTLE | EF_BLOCKED | EF_STUCK | EF_RUINS | EF_CHEER))
+                    != 0;
+                let is_drowning = (e.flags & EF_DROWN) != 0 && !is_stationary_special;
+                let is_walking = (e.flags & EF_WALKER) != 0 && !is_stationary_special && !is_drowning;
+                let (ex, ey) = if is_walking && e.move_delta != 0 {
+                    // `execute_walker_step` advances `tile_idx` to `dest` on step 0, then ticks
+                    // `anim_state` from 0..=7 over 8 ticks. Interpolate smoothly from `dest - delta`
+                    // (back = 8) to `dest` (back = 0) so turns, stops, and settling never jump.
+                    let back = 7 - (e.anim_state & 7) as i32;
+                    let h_prev = offset_tile(t as u16, -(e.move_delta as i16))
+                        .map_or(h, |prev_t| state.terrain.tile_height[prev_t] as i32);
                     (
-                        184 + 16 * (u as i32 - v as i32) + step * dx_step,
-                        64 + 8 * (u as i32 + v as i32 - h - 1) + step * dy_step + (h - h1) * step,
+                        184 + 16 * (u as i32 - v as i32) - back * dx_step,
+                        64 + 8 * (u as i32 + v as i32 - h - 1) - back * dy_step
+                            + (h - h_prev) * back,
+                    )
+                } else if is_walking || is_drowning {
+                    (
+                        184 + 16 * (u as i32 - v as i32),
+                        64 + 8 * (u as i32 + v as i32 - h - 1),
                     )
                 } else {
                     let base_x = 192 + 16 * (u as i32 - v as i32);
@@ -1130,16 +1142,16 @@ mod tests {
     fn west_edge_walker_clips_cleanly() {
         let assets = make_synthetic_assets();
         let mut state = flat_empty_state();
-        // Walker at u=0, v=6 stepping SW (delta=63, dx_step=-4) at step 7 => sx = 60 (< 64),
-        // spanning x = 60..76 so columns 60..64 clip cleanly while 64..76 render.
+        // Walker entering u=0, v=6 from the SW (move_delta=-63, NE dx_step=+4) at anim_state=0
+        // (back=7) => sx = 184 - 96 - 28 = 60 (< 64), spanning x = 60..76 so columns 60..64 clip cleanly.
         let tile = 6 * 64;
         state.entities[0] = Entity {
             flags: EF_WALKER,
             owner: Side::Good,
             strength: 100,
             tile_idx: tile,
-            move_delta: 63,
-            anim_state: 7,
+            move_delta: -63,
+            anim_state: 0,
             ..Entity::default()
         };
         state.entity_count = 1;
@@ -1527,8 +1539,8 @@ mod tests {
                 owner: Side::Good,
                 strength: 50,
                 tile_idx: t,
-                move_delta: -1,
-                anim_state: 7,
+                move_delta: 1,
+                anim_state: 0,
                 ..Entity::default()
             };
             s.terrain.tile_entity[t as usize] = 1;
@@ -1570,5 +1582,91 @@ mod tests {
             fb_east.pixels, fb_flat.pixels,
             "west-edge phenomenon wrapped across X to sample (63, 1)"
         );
+    }
+
+    #[test]
+    fn walker_turn_and_slope_interpolate_smoothly_without_jumping() {
+        let mut assets = make_synthetic_assets();
+        // Mark sprite top-left pixel with distinct color 13 so we can read exact (ex, ey).
+        for s in &mut assets.worlds[0].sprites[0..16] {
+            let mut m = Surface::transparent(16, 16);
+            m.set(0, 0, 13);
+            *s = m;
+        }
+        let find_marker = |fb: &Framebuffer| -> (i32, i32) {
+            for y in VIEWPORT_MIN_Y..VIEWPORT_MAX_Y {
+                for x in VIEWPORT_MIN_X..VIEWPORT_MAX_X {
+                    if fb.get_pixel(x, y) == Some(13) {
+                        return (x, y);
+                    }
+                }
+            }
+            panic!("walker marker pixel not found in viewport");
+        };
+
+        let mut state = flat_empty_state();
+        let tile_a: u16 = 3 * 64 + 3; // u=3, v=3, h=1 -> center (184, 96)
+        let tile_b: u16 = 3 * 64 + 4; // u=4, v=3, h=2 (uphill!) -> center (200, 96)
+        let tile_c: u16 = 4 * 64 + 4; // u=4, v=4, h=1 (downhill!) -> center (184, 112)
+        state.terrain.tile_height[tile_a as usize] = 1;
+        state.terrain.tile_height[tile_b as usize] = 2;
+        state.terrain.tile_height[tile_c as usize] = 1;
+
+        let ui = HudUiState {
+            show_cursor: false,
+            ..HudUiState::default()
+        };
+        let mut renderer = Renderer::new();
+        let mut fb = Framebuffer::new(assets.gameplay_palette.clone());
+
+        // Step 1: Walker moves East uphill from A -> B across anim_state 0..=7.
+        state.terrain.tile_entity[tile_b as usize] = 1;
+        state.entity_count = 1;
+        let mut prev_pos = (184, 96); // exact tile A center
+        for anim in 0..=7u8 {
+            state.entities[0] = Entity {
+                flags: EF_WALKER,
+                owner: Side::Good,
+                strength: 50,
+                tile_idx: tile_b,
+                move_delta: 1,
+                anim_state: anim,
+                ..Entity::default()
+            };
+            renderer.render_game(&mut fb, &state, &assets, &ui);
+            let pos = find_marker(&fb);
+            assert_eq!(pos.0 - prev_pos.0, 2, "East step {anim} dx");
+            // Uphill +1 height cancels +1 dy_step -> steady y = 96.
+            assert_eq!(pos.1 - prev_pos.1, 0, "East uphill step {anim} dy");
+            prev_pos = pos;
+        }
+        assert_eq!(prev_pos, (200, 96), "arrived smoothly at tile B");
+
+        // Step 2: Walker turns 90 deg South downhill from B -> C (anim_state = 0).
+        // Must advance only (-2, +2) from B — zero teleport!
+        state.terrain.tile_entity[tile_b as usize] = 0;
+        state.terrain.tile_entity[tile_c as usize] = 1;
+        state.entities[0] = Entity {
+            flags: EF_WALKER,
+            owner: Side::Good,
+            strength: 50,
+            tile_idx: tile_c,
+            move_delta: 64,
+            anim_state: 0,
+            ..Entity::default()
+        };
+        renderer.render_game(&mut fb, &state, &assets, &ui);
+        let turn_pos = find_marker(&fb);
+        assert_eq!(turn_pos, (198, 98), "90-degree turn must not jump");
+
+        // Step 3: Drowning entity stays on its water tile without backward walk offset.
+        state.entities[0].flags = EF_WALKER | EF_DROWN;
+        renderer.render_game(&mut fb, &state, &assets, &ui);
+        // Mark drowning sprite 0x5d..=0x64 with color 13 too, or verify tile_c position directly:
+        // (Drowning sprite is solid color 5; confirm draw_queue placed it at tile_c center (184, 112).)
+        assert!(matches!(
+            renderer.draw_queue.first(),
+            Some(DrawPayload::Sprite { x: 184, y: 112, .. })
+        ));
     }
 }

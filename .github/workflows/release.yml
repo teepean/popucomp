@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build:
@@ -203,7 +203,7 @@ jobs:
           EOF
 
           cp README.md staging/
-          tar -C staging -czf "dist/${{ matrix.artifact }}" popucomp.app README.md
+          COPYFILE_DISABLE=1 tar -C staging -czf "dist/${{ matrix.artifact }}" popucomp.app README.md
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4

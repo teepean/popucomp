@@ -445,8 +445,7 @@ impl App {
             turn_sent_for_tick: false,
             turn_wait_started: None,
         });
-        self.local_cmd_queue.clear();
-        self.mp_auto_flatten_target = 0;
+        self.reset_transient_map_state();
         self.mode = AppMode::Playing;
         self.modal = None;
         center_camera_on_start(&self.state, &mut self.hud_ui);
@@ -480,14 +479,23 @@ impl App {
             turn_sent_for_tick: false,
             turn_wait_started: None,
         });
-        self.local_cmd_queue.clear();
-        self.mp_auto_flatten_target = 0;
+        self.reset_transient_map_state();
         self.mode = AppMode::Playing;
         self.modal = None;
         center_camera_on_start(&self.state, &mut self.hud_ui);
         self.audio.send(AudioCommand::StartGameMusic);
         self.set_banner(format!("CONNECTING {addr}"), 60.0);
         Ok(())
+    }
+
+    fn reset_transient_map_state(&mut self) {
+        self.hud_ui.shake_frames = 0;
+        self.hud_ui.swamp_cursor_active = false;
+        self.input.raise_burst_remaining = 0;
+        self.last_report.visible_sfx_flags = 0;
+        self.sim_accum = 0.0;
+        self.mp_auto_flatten_target = 0;
+        self.local_cmd_queue.clear();
     }
 
     fn disconnect_net_for_local_map(&mut self) -> bool {
@@ -558,6 +566,7 @@ impl App {
             players,
         );
         self.state.paint_mode = auth_hs.paint_mode != 0;
+        self.reset_transient_map_state();
         Ok(())
     }
 
@@ -568,6 +577,20 @@ impl App {
         self.state.switch_to_one_player();
         self.state.paused = true;
         self.set_banner(banner, BANNER_DURATION_SECS);
+    }
+
+    fn apply_remote_sub8(&mut self, s8: &SubCmd8) {
+        apply_sub8_to_state(&mut self.state, s8);
+        if self.state.surrender_side.is_some() && self.state.game_over.is_none() {
+            self.state.paused = false;
+            self.state.paint_mode = false;
+        }
+        if self.state.one_player && self.net.is_some() {
+            let _ = self.disconnect_net_for_local_map();
+            self.state.switch_to_one_player();
+            self.state.paused = true;
+            self.set_banner("PEER SWITCHED TO 1P", BANNER_DURATION_SECS);
+        }
     }
 
     fn poll_network_handshake_and_side(&mut self) {
@@ -618,7 +641,10 @@ impl App {
             apply_sub7_to_state(&mut self.state, &s7);
         }
         for s8 in rx_sub8 {
-            apply_sub8_to_state(&mut self.state, &s8);
+            self.apply_remote_sub8(&s8);
+            if self.net.is_none() {
+                break;
+            }
         }
         for msg in rx_chat {
             let sender = self.state.local_side.opposite();
@@ -804,6 +830,7 @@ impl App {
             IntroOutcome::StartTutorial => {
                 self.conquest_mode = false;
                 self.state = GameState::new_tutorial(first_world_params(&self.assets));
+                self.reset_transient_map_state();
                 self.mode = AppMode::Playing;
                 self.modal = None;
                 center_camera_on_start(&self.state, &mut self.hud_ui);
@@ -813,6 +840,7 @@ impl App {
                 self.conquest_mode = true;
                 let recs = campaign_records(&self.assets, self.campaign);
                 self.state = GameState::new_conquest(0, recs, &self.worlds, Side::Good);
+                self.reset_transient_map_state();
                 self.mode = AppMode::Playing;
                 self.modal = None;
                 center_camera_on_start(&self.state, &mut self.hud_ui);
@@ -839,6 +867,7 @@ impl App {
                     GameOptions::BUILD_NEAR_TOWNS,
                     players,
                 );
+                self.reset_transient_map_state();
                 self.mode = AppMode::Playing;
                 self.modal = None;
                 center_camera_on_start(&self.state, &mut self.hud_ui);
@@ -885,6 +914,7 @@ impl App {
                 let recs = campaign_records(&self.assets, campaign);
                 self.state =
                     GameState::new_conquest(conquest_id, recs, &self.worlds, self.state.local_side);
+                self.reset_transient_map_state();
                 self.modal = None;
                 self.mode = AppMode::Playing;
                 center_camera_on_start(&self.state, &mut self.hud_ui);
@@ -910,6 +940,7 @@ impl App {
                     self.state.game_options,
                     players,
                 );
+                self.reset_transient_map_state();
                 self.modal = None;
                 self.mode = AppMode::Playing;
                 center_camera_on_start(&self.state, &mut self.hud_ui);
@@ -941,6 +972,7 @@ impl App {
                         self.state.players,
                     );
                 }
+                self.reset_transient_map_state();
                 self.modal = None;
                 center_camera_on_start(&self.state, &mut self.hud_ui);
             }
@@ -973,10 +1005,13 @@ impl App {
                         self.state.players,
                     );
                 }
+                self.reset_transient_map_state();
                 self.modal = None;
                 center_camera_on_start(&self.state, &mut self.hud_ui);
             }
             UiAction::Surrender => {
+                self.state.paused = false;
+                self.state.paint_mode = false;
                 self.send_sub8_if_connected();
                 self.modal = None;
             }
@@ -1032,6 +1067,7 @@ impl App {
                         if was_connected || !self.state.one_player {
                             self.state.switch_to_one_player();
                         }
+                        self.reset_transient_map_state();
                         self.modal = None;
                         self.mode = AppMode::Playing;
                         center_camera_on_start(&self.state, &mut self.hud_ui);
@@ -1049,6 +1085,7 @@ impl App {
                 conquered_all,
                 score,
             } => {
+                self.reset_transient_map_state();
                 self.modal = None;
                 let mut vc = VictoryController::new(
                     self.state.conquest_id,
@@ -1352,7 +1389,7 @@ impl App {
                 match self.mode {
                     AppMode::Intro => {
                         if button == MouseButton::Left {
-                            let out = self.intro.handle_click(fx, fy);
+                            let out = self.intro.handle_click_for_assets(fx, fy, &self.assets);
                             if let Some(ev) = self.intro.take_music_event() {
                                 self.dispatch_intro_music(ev);
                             }
@@ -1406,6 +1443,7 @@ impl App {
             return;
         };
         let _ = self.disconnect_net_for_local_map();
+        self.reset_transient_map_state();
         if vc.conquered_all {
             self.intro = IntroController::new();
             self.mode = AppMode::Intro;
@@ -1518,13 +1556,13 @@ impl App {
             } else {
                 self.assets.font.clone()
             };
-            let text_w = (msg.len().min(36) * 8) as i32;
+            let (shown, char_count) = truncate_banner(msg, 36);
+            let text_w = (char_count * 8) as i32;
             let bw = (text_w + 12).min(FB_WIDTH as i32 - 8);
             let bx = (FB_WIDTH as i32 - bw) / 2;
             fb.draw_rect(bx, 4, bw, 14, 0);
             fb.draw_rect_outline(bx, 4, bw, 14, 5);
-            let shown = &msg[..msg.len().min(36)];
-            let tx = bx + (bw - shown.len() as i32 * 8) / 2;
+            let tx = bx + (bw - text_w) / 2;
             fb.draw_text(&font, tx, 7, shown, Some(10));
         }
     }
@@ -1541,6 +1579,13 @@ impl App {
             Ok(()) => self.set_banner(format!("SHOT {name}"), 2.5),
             Err(e) => self.set_banner(format!("SHOT ERR: {e}"), 3.0),
         }
+    }
+}
+
+fn truncate_banner(msg: &str, max_chars: usize) -> (&str, usize) {
+    match msg.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (&msg[..byte_idx], max_chars),
+        None => (msg, msg.chars().count()),
     }
 }
 
@@ -2001,5 +2046,147 @@ mod tests {
             assert!(app.state.one_player, "expected one_player after map transition");
         }
         let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn remote_sub8_one_player_disconnects_net_and_pauses() {
+        let mut app = make_test_app();
+        attach_dummy_net(&mut app);
+        app.state.paused = false;
+        let s8 = SubCmd8 {
+            game_options: app.state.game_options.bits(),
+            one_player: 1,
+            paint_mode: 0,
+            local_side: app.state.local_side.opposite() as u8,
+            good_is_ai: 0,
+            evil_is_ai: 0,
+            map_action: 0,
+            surrender_side: 0xff,
+            saved_flag: 0,
+            one_player_dup: 1,
+            reconnect_flag: 0,
+        };
+        app.apply_remote_sub8(&s8);
+        assert!(app.net.is_none());
+        assert!(app.state.one_player);
+        assert!(app.state.paused);
+        assert!(!app.state.players[app.state.local_side.index()].is_ai);
+        assert!(app.state.players[app.state.local_side.opposite().index()].is_ai);
+        assert_eq!(
+            app.banner.as_ref().map(|(m, _)| m.as_str()),
+            Some("PEER SWITCHED TO 1P")
+        );
+    }
+
+    #[test]
+    fn surrender_while_paused_or_painting_triggers_game_ended() {
+        for (paused, paint_mode) in [(true, false), (false, true), (true, true)] {
+            let mut app = make_test_app();
+            app.mode = AppMode::Playing;
+            app.state.paused = paused;
+            app.state.paint_mode = paint_mode;
+            app.state.surrender_side = Some(app.state.local_side);
+            app.handle_ui_action(UiAction::Surrender);
+            assert!(!app.state.paused);
+            assert!(!app.state.paint_mode);
+            app.step_simulation_if_ready();
+            assert_eq!(
+                app.state.game_over,
+                Some(app.state.local_side.opposite())
+            );
+            assert!(matches!(app.modal, Some(ModalDialog::GameStats { won: false, .. })));
+        }
+
+        // Also verify remote SubCmd8 surrender clears paused/paint_mode and ends the game.
+        let mut app = make_test_app();
+        app.mode = AppMode::Playing;
+        app.state.paused = true;
+        app.state.paint_mode = true;
+        let s8 = SubCmd8 {
+            game_options: app.state.game_options.bits(),
+            one_player: 0,
+            paint_mode: 1,
+            local_side: app.state.local_side.opposite() as u8,
+            good_is_ai: 0,
+            evil_is_ai: 0,
+            map_action: 0,
+            surrender_side: app.state.local_side.opposite() as u8,
+            saved_flag: 0,
+            one_player_dup: 0,
+            reconnect_flag: 0,
+        };
+        app.apply_remote_sub8(&s8);
+        assert!(!app.state.paused);
+        assert!(!app.state.paint_mode);
+        app.run_single_sim_tick();
+        assert_eq!(app.state.game_over, Some(app.state.local_side));
+    }
+
+    #[test]
+    fn map_transitions_reset_transient_ui_and_input_state() {
+        let dirty = |app: &mut App| {
+            app.hud_ui.shake_frames = 7;
+            app.hud_ui.swamp_cursor_active = true;
+            app.input.raise_burst_remaining = 3;
+            app.last_report.visible_sfx_flags = 0x0f;
+            app.sim_accum = 0.25;
+            app.mp_auto_flatten_target = 42;
+            app.local_cmd_queue.push_back(Command::TogglePause);
+        };
+        let assert_clean = |app: &App| {
+            assert_eq!(app.hud_ui.shake_frames, 0);
+            assert!(!app.hud_ui.swamp_cursor_active);
+            assert_eq!(app.input.raise_burst_remaining, 0);
+            assert_eq!(app.last_report.visible_sfx_flags, 0);
+            assert_eq!(app.sim_accum, 0.0);
+            assert_eq!(app.mp_auto_flatten_target, 0);
+            assert!(app.local_cmd_queue.is_empty());
+        };
+
+        let mut app = make_test_app();
+        dirty(&mut app);
+        app.handle_intro_outcome(IntroOutcome::StartTutorial);
+        assert_clean(&app);
+
+        dirty(&mut app);
+        app.handle_ui_action(UiAction::RestartMap);
+        assert_clean(&app);
+
+        dirty(&mut app);
+        app.handle_ui_action(UiAction::NextMap);
+        assert_clean(&app);
+
+        dirty(&mut app);
+        app.handle_ui_action(UiAction::ProceedToVictory {
+            next_conquest_id: 250,
+            conquered_all: true,
+            score: 1000,
+        });
+        assert_clean(&app);
+
+        dirty(&mut app);
+        app.finish_victory();
+        assert_eq!(app.mode, AppMode::Intro);
+        assert_clean(&app);
+    }
+
+    #[test]
+    fn truncate_banner_respects_utf8_char_boundaries() {
+        // 35 ASCII chars + 'é' (2 bytes) + 'ü' (2 bytes) + '!' = 38 chars.
+        let s = format!("{}éü!", "a".repeat(35));
+        let (shown, count) = truncate_banner(&s, 36);
+        assert_eq!(count, 36);
+        assert_eq!(shown, format!("{}é", "a".repeat(35)));
+
+        // Multi-byte chars straddling byte 36 (12 x 4-byte emoji = 12 chars, 48 bytes).
+        let emoji = "🎮".repeat(12);
+        let (shown_emoji, emoji_count) = truncate_banner(&emoji, 36);
+        assert_eq!(emoji_count, 12);
+        assert_eq!(shown_emoji, emoji);
+        // Should also render without panicking.
+        let mut app = make_test_app();
+        app.set_banner(format!("{}éü!", "ä".repeat(35)), 5.0);
+        let mut fb = Framebuffer::new(app.assets.gameplay_palette.clone());
+        app.render(&mut fb);
     }
 }

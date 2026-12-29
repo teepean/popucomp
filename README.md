@@ -28,7 +28,7 @@ No copyrighted game data is included in this repository or in release archives. 
 When neither `--amiga` nor `--dos` is passed, `popucomp` searches the current working directory and its parent directory for:
 
 1. A `DATA/` directory (case-insensitive) containing `WORLD.DAT`.
-2. `.adf` files directly in the root, or inside subdirectories whose name contains `populous`.
+2. `.adf` files directly in the current working directory, or inside subdirectories whose name contains `populous` (falling back to the parent directory if none are found in the current working directory).
 
 ### Explicit Paths
 
@@ -87,7 +87,7 @@ Gameplay and Paint Map bindings are loaded from `DATA/KEYS.DAT` when present (ot
 | Title Menu | `1` / click `TUTORIAL` | Start Tutorial |
 | Title Menu | `2` / click `CONQUEST` | Start Conquest |
 | Title Menu | `3` / click `CUSTOM` | Start Custom game |
-| Intro Diorama | Any key or click | Return to Title Menu |
+| Intro Diorama | Any key or left-click | Return to Title Menu |
 | Victory Screen | Any key or click | Continue to next conquest map (or Title Menu after final map) |
 
 ### Gameplay (`KEYS.DAT` Table 0)

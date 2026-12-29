@@ -375,7 +375,13 @@ impl GameState {
         }
 
         if self.paused || self.paint_mode {
-            self.execute_queued_commands(&mut events);
+            if let Some(surr) = self.surrender_side {
+                let winner = surr.opposite();
+                self.game_over = Some(winner);
+                events.push(SimEvent::GameEnded { winner });
+            } else {
+                self.execute_queued_commands(&mut events);
+            }
             return events;
         }
 

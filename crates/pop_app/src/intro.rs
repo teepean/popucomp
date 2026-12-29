@@ -1,5 +1,6 @@
 use pop_assets::amiga::IntroBinaryData;
-use pop_assets::planar::{clean_room_fallback_font, Surface, TRANSPARENT};
+use pop_assets::pack::AssetMode;
+use pop_assets::planar::{clean_room_fallback_font, Palette, Surface, TRANSPARENT};
 use pop_assets::AssetPack;
 
 use crate::framebuffer::{Framebuffer, FB_HEIGHT, FB_WIDTH};
@@ -134,6 +135,28 @@ impl IntroController {
     /// Hit-tests `load.pic` bottom-right buttons (`TUTORIAL`, `CONQUEST`, `CUSTOM`)
     /// per `POPULOUS_AMIGA_SPEC.md` §2.1. Clicking during the diorama returns to the title menu.
     pub fn handle_click(&mut self, x: i16, y: i16) -> IntroOutcome {
+        self.handle_click_with_layout(x, y, false)
+    }
+
+    /// Hit-tests either baked DOS `EGALOAD.DAT` bottom-bar buttons (in `DosOnly` mode when
+    /// `load_pic` is present) or Amiga `load.pic` bottom-right buttons.
+    pub fn handle_click_for_assets(
+        &mut self,
+        x: i16,
+        y: i16,
+        assets: &AssetPack,
+    ) -> IntroOutcome {
+        let dos_bottom_bar =
+            assets.mode == AssetMode::DosOnly && assets.presentation.load_pic.is_some();
+        self.handle_click_with_layout(x, y, dos_bottom_bar)
+    }
+
+    fn handle_click_with_layout(
+        &mut self,
+        x: i16,
+        y: i16,
+        dos_bottom_bar: bool,
+    ) -> IntroOutcome {
         if self.is_diorama() {
             self.exit_diorama_to_title();
             return IntroOutcome::None;
@@ -144,7 +167,17 @@ impl IntroController {
         if let IntroPhase::TitleMenu { ref mut idle_ticks } = self.phase {
             *idle_ticks = 0;
         }
-        if x >= 231 && (156..=169).contains(&y) {
+        if dos_bottom_bar {
+            if (0..=92).contains(&x) && (185..=199).contains(&y) {
+                IntroOutcome::StartTutorial
+            } else if (114..=206).contains(&x) && (185..=199).contains(&y) {
+                IntroOutcome::StartConquest
+            } else if (227..=319).contains(&x) && (185..=199).contains(&y) {
+                IntroOutcome::StartCustom
+            } else {
+                IntroOutcome::None
+            }
+        } else if x >= 231 && (156..=169).contains(&y) {
             IntroOutcome::StartTutorial
         } else if x >= 231 && (170..=183).contains(&y) {
             IntroOutcome::StartConquest
@@ -305,8 +338,8 @@ impl IntroController {
             fb.draw_text(&font, 68, 76, "SUPPLY AMIGA/DOS DATA", Some(5));
         }
 
-        // DOS-only EGALOAD.DAT (or missing load.pic) lacks the baked-in Amiga bottom-right buttons.
-        if assets.presentation.intro.is_none() {
+        // Only draw synthetic fallback buttons when no title image (load.pic / EGALOAD.DAT) is loaded.
+        if assets.presentation.load_pic.is_none() {
             let font = active_font(assets);
             let buttons = [
                 (231, 156, 85, 13, "TUTORIAL"),
@@ -864,6 +897,34 @@ fn active_font(assets: &AssetPack) -> Vec<Surface> {
     }
 }
 
+fn brightest_neutral_palette_index(palette: &Palette) -> u8 {
+    let mut best_neutral: Option<(u32, u8)> = None;
+    let mut best_any: Option<(u32, u32, u8)> = None;
+    for idx in 0u8..=254 {
+        let rgba = palette.0[idx as usize];
+        let r = (rgba >> 24) & 0xff;
+        let g = (rgba >> 16) & 0xff;
+        let b = (rgba >> 8) & 0xff;
+        let lum = r * 77 + g * 150 + b * 29;
+        if lum == 0 {
+            continue;
+        }
+        let spread = r.max(g).max(b) - r.min(g).min(b);
+        if spread <= 24 && best_neutral.is_none_or(|(best_lum, _)| lum > best_lum) {
+            best_neutral = Some((lum, idx));
+        }
+        if best_any.is_none_or(|(best_lum, best_spread, _)| {
+            lum > best_lum || (lum == best_lum && spread < best_spread)
+        }) {
+            best_any = Some((lum, spread, idx));
+        }
+    }
+    best_neutral
+        .map(|(_, idx)| idx)
+        .or_else(|| best_any.map(|(_, _, idx)| idx))
+        .unwrap_or(15)
+}
+
 fn draw_intro_cursor(fb: &mut Framebuffer, assets: &AssetPack, mouse_pos: Option<(i16, i16)>) {
     let Some((mx, my)) = mouse_pos else {
         return;
@@ -876,11 +937,12 @@ fn draw_intro_cursor(fb: &mut Framebuffer, assets: &AssetPack, mouse_pos: Option
     {
         fb.blit_surface_masked(spr, mx as i32, my as i32);
     } else {
+        let color = brightest_neutral_palette_index(&fb.palette);
         for d in 0..7i32 {
-            fb.set_pixel(mx as i32 + d, my as i32 + d, 5);
-            fb.set_pixel(mx as i32, my as i32 + d, 5);
+            fb.set_pixel(mx as i32 + d, my as i32 + d, color);
+            fb.set_pixel(mx as i32, my as i32 + d, color);
             if d < 5 {
-                fb.set_pixel(mx as i32 + d, my as i32, 5);
+                fb.set_pixel(mx as i32 + d, my as i32, color);
             }
         }
     }
@@ -892,10 +954,8 @@ mod tests {
     use pop_assets::amiga::{HubbardSongData, IntroActorInit, IntroBinaryData};
     use pop_assets::dos::KeyBindings;
     use pop_assets::pack::{
-        AssetDiagnostics, AssetMode, AudioAssets, PresentationAssets, WorldAssets,
-        WorldVisualSource,
+        AssetDiagnostics, AudioAssets, PresentationAssets, WorldAssets, WorldVisualSource,
     };
-    use pop_assets::planar::{Palette, Surface};
     use pop_sim::types::WorldParams;
 
     fn synthetic_intro_assets() -> AssetPack {
@@ -1152,12 +1212,18 @@ mod tests {
     }
 
     #[test]
-    fn dos_only_title_renders_clickable_labels_and_stays_safe() {
+    fn dos_only_title_omits_overlay_uses_bottom_hitboxes_and_neutral_cursor() {
         let mut assets = synthetic_intro_assets();
         assets.mode = AssetMode::DosOnly;
         assets.presentation.intro = None;
         assets.presentation.demo = None;
         assets.presentation.load_pic = Some(Surface::solid(320, 200, 0));
+        // Put purple at index 5 and white at index 14 to verify dynamic neutral cursor selection.
+        let mut pal = Palette::default();
+        pal.0[5] = Palette::rgba(160, 0, 160);
+        pal.0[14] = Palette::rgba(255, 255, 255);
+        assets.presentation.load_palette = Some(pal);
+        assets.worlds[0].sprites[0x81] = Surface::transparent(16, 16);
 
         let mut ctrl = IntroController::new();
         for _ in 0..(TITLE_IDLE_TICKS + 10) {
@@ -1166,9 +1232,63 @@ mod tests {
         assert!(!ctrl.is_diorama());
 
         let mut fb = Framebuffer::new(assets.gameplay_palette.clone());
-        ctrl.render(&mut fb, &assets, Some((260, 162)));
-        // Bottom-right fallback button renders visible pixels.
+        ctrl.render(&mut fb, &assets, Some((160, 100)));
+        // Baked EGALOAD.DAT is present: NO synthetic overlay buttons may be drawn.
+        assert_eq!(fb.get_pixel(231, 156), Some(0));
+        assert_eq!(fb.get_pixel(241, 184), Some(0));
+        // Fallback arrow picks bright neutral index 14 rather than purple index 5.
+        assert_eq!(fb.get_pixel(160, 100), Some(14));
+
+        // DOS bottom-bar hitboxes match baked F1/F2/F3 buttons.
+        assert_eq!(
+            ctrl.handle_click_for_assets(0, 185, &assets),
+            IntroOutcome::StartTutorial
+        );
+        assert_eq!(
+            ctrl.handle_click_for_assets(92, 199, &assets),
+            IntroOutcome::StartTutorial
+        );
+        assert_eq!(ctrl.handle_click_for_assets(100, 190, &assets), IntroOutcome::None);
+        assert_eq!(
+            ctrl.handle_click_for_assets(114, 185, &assets),
+            IntroOutcome::StartConquest
+        );
+        assert_eq!(
+            ctrl.handle_click_for_assets(206, 199, &assets),
+            IntroOutcome::StartConquest
+        );
+        assert_eq!(ctrl.handle_click_for_assets(215, 190, &assets), IntroOutcome::None);
+        assert_eq!(
+            ctrl.handle_click_for_assets(227, 185, &assets),
+            IntroOutcome::StartCustom
+        );
+        assert_eq!(
+            ctrl.handle_click_for_assets(319, 199, &assets),
+            IntroOutcome::StartCustom
+        );
+        // Old Amiga bottom-right coordinates do not trigger in DOS-only mode with EGALOAD.DAT.
+        assert_eq!(ctrl.handle_click_for_assets(260, 162, &assets), IntroOutcome::None);
+
+        // Amiga load.pic with intro == None still omits overlays and retains Amiga hitboxes.
+        assets.mode = AssetMode::AmigaOnly;
+        fb.clear(0);
+        ctrl.render(&mut fb, &assets, None);
+        assert_eq!(fb.get_pixel(231, 156), Some(0));
+        assert_eq!(
+            ctrl.handle_click_for_assets(260, 162, &assets),
+            IntroOutcome::StartTutorial
+        );
+        assert_eq!(ctrl.handle_click_for_assets(40, 190, &assets), IntroOutcome::None);
+
+        // Missing load_pic DOES render synthetic fallback buttons and keeps Amiga hitboxes.
+        assets.mode = AssetMode::DosOnly;
+        assets.presentation.load_pic = None;
+        ctrl.render(&mut fb, &assets, None);
         assert_eq!(fb.get_pixel(231, 156), Some(5));
+        assert_eq!(
+            ctrl.handle_click_for_assets(260, 162, &assets),
+            IntroOutcome::StartTutorial
+        );
     }
 
     #[test]

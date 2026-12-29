@@ -187,10 +187,10 @@ fn render_victory_banner(fb: &mut Framebuffer, font: &[Surface], vc: &VictoryCon
         draw_centered_shadowed(fb, font, 21, &line2, 12);
     }
 
-    fb.draw_rect(28, 174, 264, 22, 0);
-    fb.draw_rect_outline(28, 174, 264, 22, 11);
+    fb.draw_rect(28, 169, 264, 27, 0);
+    fb.draw_rect_outline(28, 169, 264, 27, 11);
     let score_line = format!("SCORE: {}  -  CLICK/KEY", vc.score);
-    draw_centered_shadowed(fb, font, 181, &score_line, 13);
+    draw_centered_shadowed(fb, font, 179, &score_line, 13);
 }
 
 #[cfg(test)]
@@ -296,5 +296,30 @@ mod tests {
             vc.tick(true);
         }
         assert!(!vc.wink_active);
+    }
+
+    #[test]
+    fn victory_bottom_banner_covers_baked_continue_area() {
+        let mut assets = synthetic_victory_assets(false);
+        let mut lord = Surface::solid(320, 200, 0);
+        // Simulate baked "CONTINUE" bright pixels spanning y = 171..=178, x = 143..=191.
+        for y in 171..=178u16 {
+            for x in 143..=191u16 {
+                lord.set(x, y, 13);
+            }
+        }
+        assets.presentation.lord = Some(lord);
+
+        let vc = VictoryController::new(2465, 0, true, 50_000);
+        let mut fb = Framebuffer::new(assets.gameplay_palette.clone());
+        vc.render(&mut fb, &assets);
+
+        // Top outline at y = 169, interior fully cleared over baked CONTINUE rows 171..=178.
+        for x in 143..=191i32 {
+            assert_eq!(fb.get_pixel(x, 169), Some(11));
+            for y in 170..=178i32 {
+                assert_eq!(fb.get_pixel(x, y), Some(0), "leaked pixel at ({x}, {y})");
+            }
+        }
     }
 }

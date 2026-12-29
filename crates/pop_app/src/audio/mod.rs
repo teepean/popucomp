@@ -672,8 +672,9 @@ impl SdlAudioOutput {
         let stream = audio_subsystem
             .open_playback_stream(&spec, cb_state)
             .map_err(|e| e.to_string())?;
-        stream.resume().map_err(|e| e.to_string())?;
-        Ok(Self { stream, handle })
+        let output = Self { stream, handle };
+        output.stream.resume().map_err(|e| e.to_string())?;
+        Ok(output)
     }
 
     pub fn handle(&self) -> AudioHandle {

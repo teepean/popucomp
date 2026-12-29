@@ -16,7 +16,7 @@ pub const VIEWPORT_MIN_Y: i32 = 0;
 pub const VIEWPORT_MAX_X: i32 = 320;
 pub const VIEWPORT_MAX_Y: i32 = 200;
 
-const MAX_DRAW_QUEUE: usize = 64;
+const MAX_DRAW_QUEUE: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CursorSprite {

@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "crates/pop_sim",
     "crates/pop_assets",
+    "crates/pop_app",
 ]

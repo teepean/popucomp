@@ -1,0 +1,14 @@
+[package]
+name = "pop_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pop_sim = { path = "../pop_sim" }
+pop_assets = { path = "../pop_assets" }
+sdl3 = { version = "0.24", default-features = false }
+
+[features]
+default = ["sdl-static"]
+sdl-static = ["sdl3/build-from-source-static"]
+sdl-system = ["sdl3/use-pkg-config"]

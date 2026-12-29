@@ -982,10 +982,10 @@ fn tick_settlement(ctx: &mut SimCtx<'_>, idx: usize) {
     let owner = ctx.entities[idx].owner;
     let tile = ctx.entities[idx].tile_idx;
     let eval = ctx.terrain.eval_flatland(owner, tile);
+    let was_castle = (tile as usize) < TILE_COUNT && ctx.terrain.tile_object[tile as usize] == 0x2a;
 
     if eval.score == 0 || is_knight(&ctx.entities[idx]) || *ctx.armageddon {
-        let is_castle = (tile as usize) < TILE_COUNT && ctx.terrain.tile_object[tile as usize] == 0x2a;
-        clear_settlement_footprint(ctx.terrain, owner, tile, is_castle);
+        clear_settlement_footprint(ctx.terrain, owner, tile, was_castle);
         ctx.entities[idx].flags = EF_WALKER;
         ctx.entities[idx].anim_state = 0;
         ctx.entities[idx].spawned_from_tile = 0;
@@ -1000,6 +1000,9 @@ fn tick_settlement(ctx: &mut SimCtx<'_>, idx: usize) {
         ((eval.score as usize) * 10) / 305
     };
     let cap = if is_castle { 3050 } else { eval.score };
+    if was_castle && !is_castle {
+        clear_settlement_footprint(ctx.terrain, owner, tile, true);
+    }
     stamp_settlement(ctx.terrain, owner, tile, tier, is_castle);
     ctx.entities[idx].anim_state = if is_castle { 0x2a } else { 0x20 + tier as u8 };
 
@@ -1866,5 +1869,62 @@ mod tests {
         assert_eq!(w.entities[2].flags, 0);
         assert_eq!(w.terrain.tile_terrain[ts as usize], 0x0f);
         assert!(w.events.contains(&SimEvent::Sfx(crate::types::SfxId::SwampSink)));
+    }
+
+    #[test]
+    fn castle_downgrade_clears_outer_walls_and_survives_as_tier9() {
+        let mut w = TestWorld::new(0);
+        let center = tile(25, 25);
+        fill_flat(&mut w.terrain, 25, 25, 3, 0x0f);
+        w.entities[0] = Entity {
+            flags: EF_SETTLEMENT,
+            owner: Side::Good,
+            vision_range: 1,
+            weapon_rating: 1,
+            strength: 200,
+            tile_idx: center,
+            ..Entity::default()
+        };
+        w.terrain.tile_entity[center as usize] = 1;
+        w.entity_count = 1;
+        w.tick_count = 1;
+
+        // Tick 1: forms Castle (0x2a) with 8 outer wall/turret tiles.
+        tick_entities(&mut w.ctx());
+        assert_eq!(w.terrain.tile_object[center as usize], 0x2a);
+        for &delta in &SPIRAL_25[1..9] {
+            let p = offset_tile(center, delta).unwrap();
+            assert!((0x29..=0x2c).contains(&w.terrain.tile_object[p]));
+        }
+
+        // Disrupt 1 outer radius-2 star tile (SPIRAL_25[13] = (+2, -2)) to a slope.
+        let corner_r2 = offset_tile(center, SPIRAL_25[13]).unwrap();
+        w.terrain.tile_terrain[corner_r2] = 0x01;
+
+        // Tick 2: downgrades to tier-9 house (0x29) and clears all 8 outer wall tiles.
+        w.tick_count = 2;
+        tick_entities(&mut w.ctx());
+        assert_eq!(w.entities[0].flags, EF_SETTLEMENT);
+        assert_eq!(w.terrain.tile_object[center as usize], 0x29);
+        assert_eq!(w.entities[0].anim_state, 0x29);
+        for &delta in &SPIRAL_25[1..9] {
+            let p = offset_tile(center, delta).unwrap();
+            assert_eq!(
+                w.terrain.tile_object[p], 0,
+                "outer wall tile delta={delta} should be cleared on Castle downgrade"
+            );
+        }
+        // Radius-2 edge tiles (SPIRAL_25[17..25]) revert from owned farm to unclaimed flat (0x0f).
+        for &delta in &SPIRAL_25[17..25] {
+            let p = offset_tile(center, delta).unwrap();
+            assert_eq!(w.terrain.tile_terrain[p], 0x0f);
+        }
+
+        // Tick 3: downgraded tier-9 house stays alive instead of collapsing.
+        w.tick_count = 3;
+        tick_entities(&mut w.ctx());
+        assert_eq!(w.entities[0].flags, EF_SETTLEMENT);
+        assert_eq!(w.terrain.tile_object[center as usize], 0x29);
+        assert_eq!(w.entities[0].anim_state, 0x29);
     }
 }

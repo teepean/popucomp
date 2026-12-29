@@ -2,6 +2,7 @@ use crate::prng::Prng;
 
 pub const CONQUEST_STEP: u16 = 5;
 pub const MAX_CONQUEST_ID: u16 = 2470;
+pub const MAX_PASSWORD_SCAN_ID: u16 = 5000;
 
 pub const PREFIX: [&str; 32] = [
     "RING", "VERY", "KILL", "SHAD", "HURT", "WEAV", "MIN", "EOA", "COR", "JOS", "ALP", "HAM",
@@ -64,7 +65,7 @@ pub fn parse_world_input(input: &str) -> WorldInput {
     if upper == "GENESIS" {
         return WorldInput::Conquest(0);
     }
-    for id in (0..=MAX_CONQUEST_ID).step_by(CONQUEST_STEP as usize) {
+    for id in (0..=MAX_PASSWORD_SCAN_ID).step_by(CONQUEST_STEP as usize) {
         if encode_world_name(id) == upper {
             return WorldInput::Conquest(id);
         }
@@ -99,5 +100,21 @@ mod tests {
         assert_eq!(parse_world_input("shisoding"), WorldInput::Conquest(0));
         assert_eq!(parse_world_input("0"), WorldInput::CustomSeed(0));
         assert_eq!(parse_world_input("65536"), WorldInput::Invalid);
+    }
+
+    #[test]
+    fn world_names_scan_past_eof_passwords_through_5000() {
+        assert_eq!(encode_world_name(2475), "ALPDIEOUT");
+        assert_eq!(encode_world_name(5000), "EOADIEPERT");
+        assert_eq!(parse_world_input("ALPDIEOUT"), WorldInput::Conquest(2475));
+        assert_eq!(parse_world_input("EOADIEPERT"), WorldInput::Conquest(5000));
+        for id in (0..=5000u16).step_by(5) {
+            let name = encode_world_name(id);
+            assert_eq!(parse_world_input(&name), WorldInput::Conquest(id));
+        }
+        assert_eq!(
+            parse_world_input(&encode_world_name(5005)),
+            WorldInput::Invalid
+        );
     }
 }

@@ -17,5 +17,5 @@ pub use types::{
 };
 pub use world_names::{
     display_world_name, encode_world_name, parse_world_input, WorldInput, CONQUEST_STEP,
-    MAX_CONQUEST_ID, MIDDLE, PREFIX, SUFFIX,
+    MAX_CONQUEST_ID, MAX_PASSWORD_SCAN_ID, MIDDLE, PREFIX, SUFFIX,
 };

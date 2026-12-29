@@ -1,8 +1,19 @@
+pub mod entities;
+pub mod phenomena;
+pub mod powers;
 pub mod prng;
 pub mod progression;
 pub mod terrain;
 pub mod types;
 pub mod world_names;
+
+pub use entities::{
+    alloc_entity, clear_settlement_footprint, find_nearest_enemy, is_knight, kill_entity,
+    mode123_choose_delta, offset_tile, recount_factions, scorch_settlement_footprint,
+    spawn_initial_populations, tick_entities, SimCtx,
+};
+pub use phenomena::{spawn_phenomenon, tick_phenomena};
+pub use powers::{execute_power, PowerOutcome};
 
 pub use prng::Prng;
 pub use progression::{

@@ -5,9 +5,10 @@ use pop_assets::AssetPack;
 
 use crate::framebuffer::{Framebuffer, FB_HEIGHT, FB_WIDTH};
 
-pub const TITLE_IDLE_TICKS: u32 = 600;
+pub const TITLE_IDLE_TICKS: u32 = 500;
+const BOUNCE_FRAME_DIV: u32 = 3;
 const BANNER_HOLD_TICKS: u32 = 90;
-const VM_FRAME_DIV: u32 = 2;
+const VM_FRAME_DIV: u32 = 6;
 const CREDITS_LINE_STEP: i32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,15 +50,18 @@ enum DioramaStage {
     IslandDrop {
         y: [i16; 100],
         vel: [i16; 100],
+        bounce_div: u32,
     },
     BannerDrop {
         y: [i16; 18],
         vel: [i16; 18],
         hold_ticks: u32,
+        bounce_div: u32,
     },
     BannerExit {
         y: [i16; 18],
         vel: [i16; 18],
+        bounce_div: u32,
     },
     ScriptedBattle {
         actors: [ActorRuntime; 16],
@@ -118,7 +122,11 @@ impl IntroController {
             y[i] = (self.next_rand() % 13) as i16 + 232;
             vel[i] = (self.next_rand() % 9) as i16;
         }
-        self.phase = IntroPhase::Diorama(Box::new(DioramaStage::IslandDrop { y, vel }));
+        self.phase = IntroPhase::Diorama(Box::new(DioramaStage::IslandDrop {
+            y,
+            vel,
+            bounce_div: 0,
+        }));
         self.pending_music = Some(IntroMusicEvent::PlayTitleMusic);
     }
 
@@ -207,7 +215,7 @@ impl IntroController {
         }
     }
 
-    /// Advances the title idle timer or diorama simulation by one 60 Hz frame.
+    /// Advances the title idle timer or diorama simulation by one 50 Hz PAL VBI tick.
     pub fn tick(&mut self, assets: &AssetPack) {
         match &mut self.phase {
             IntroPhase::TitleMenu { idle_ticks } => {
@@ -234,23 +242,44 @@ impl IntroController {
 
         if let IntroPhase::Diorama(stage) = &mut self.phase {
             match stage.as_mut() {
-                DioramaStage::IslandDrop { y, vel } => {
-                    if step_bounce(y, vel) {
-                        let mut by = [0i16; 18];
-                        let mut bvel = [0i16; 18];
-                        for i in 0..18 {
-                            by[i] = (self.next_rand() % 13) as i16 + 232;
-                            bvel[i] = (self.next_rand() % 9) as i16;
+                DioramaStage::IslandDrop { y, vel, bounce_div } => {
+                    *bounce_div = bounce_div.saturating_add(1);
+                    if *bounce_div >= BOUNCE_FRAME_DIV {
+                        *bounce_div = 0;
+                        if step_bounce(y, vel) {
+                            let mut by = [0i16; 18];
+                            let mut bvel = [0i16; 18];
+                            for i in 0..18 {
+                                by[i] = (self.next_rand() % 13) as i16 + 232;
+                                bvel[i] = (self.next_rand() % 9) as i16;
+                            }
+                            next_stage = Some(DioramaStage::BannerDrop {
+                                y: by,
+                                vel: bvel,
+                                hold_ticks: 0,
+                                bounce_div: 0,
+                            });
                         }
-                        next_stage = Some(DioramaStage::BannerDrop {
-                            y: by,
-                            vel: bvel,
-                            hold_ticks: 0,
-                        });
                     }
                 }
-                DioramaStage::BannerDrop { y, vel, hold_ticks } => {
-                    if *hold_ticks > 0 || step_bounce(y, vel) {
+                DioramaStage::BannerDrop {
+                    y,
+                    vel,
+                    hold_ticks,
+                    bounce_div,
+                } => {
+                    let settled = if *hold_ticks > 0 {
+                        true
+                    } else {
+                        *bounce_div = bounce_div.saturating_add(1);
+                        if *bounce_div >= BOUNCE_FRAME_DIV {
+                            *bounce_div = 0;
+                            step_bounce(y, vel)
+                        } else {
+                            false
+                        }
+                    };
+                    if settled {
                         *hold_ticks = hold_ticks.saturating_add(1);
                         if *hold_ticks >= BANNER_HOLD_TICKS {
                             let ey = [0xa0i16; 18];
@@ -258,13 +287,21 @@ impl IntroController {
                             for v in &mut evel {
                                 *v = (self.next_rand() & 7) as i16;
                             }
-                            next_stage = Some(DioramaStage::BannerExit { y: ey, vel: evel });
+                            next_stage = Some(DioramaStage::BannerExit {
+                                y: ey,
+                                vel: evel,
+                                bounce_div: 0,
+                            });
                         }
                     }
                 }
-                DioramaStage::BannerExit { y, vel } => {
-                    if step_bounce(y, vel) {
-                        next_stage = Some(init_scripted_battle(intro));
+                DioramaStage::BannerExit { y, vel, bounce_div } => {
+                    *bounce_div = bounce_div.saturating_add(1);
+                    if *bounce_div >= BOUNCE_FRAME_DIV {
+                        *bounce_div = 0;
+                        if step_bounce(y, vel) {
+                            next_stage = Some(init_scripted_battle(intro));
+                        }
                     }
                 }
                 DioramaStage::ScriptedBattle {
@@ -1334,14 +1371,40 @@ mod tests {
         assert!(step_bounce(&mut y, &mut vel));
         assert_eq!((y[0], vel[0]), (0, 0));
 
-        // BannerDrop holds cleanly for exactly BANNER_HOLD_TICKS without re-stepping bounce.
+        // IslandDrop divides bounce physics by BOUNCE_FRAME_DIV so bounces run at authentic Amiga speed.
         let assets = synthetic_intro_assets();
         let intro = assets.presentation.intro.as_ref().unwrap();
+        let mut island_ctrl = IntroController {
+            phase: IntroPhase::Diorama(Box::new(DioramaStage::IslandDrop {
+                y: [10; 100],
+                vel: [0; 100],
+                bounce_div: 0,
+            })),
+            pending_music: None,
+            prng_state: 1,
+        };
+        for _ in 0..(BOUNCE_FRAME_DIV - 1) {
+            island_ctrl.tick_diorama(intro);
+            if let IntroPhase::Diorama(stage) = &island_ctrl.phase {
+                if let DioramaStage::IslandDrop { y, .. } = stage.as_ref() {
+                    assert_eq!(y[0], 10);
+                }
+            }
+        }
+        island_ctrl.tick_diorama(intro);
+        if let IntroPhase::Diorama(stage) = &island_ctrl.phase {
+            if let DioramaStage::IslandDrop { y, vel, .. } = stage.as_ref() {
+                assert_eq!((y[0], vel[0]), (9, 1));
+            }
+        }
+
+        // BannerDrop holds cleanly for exactly BANNER_HOLD_TICKS without re-stepping bounce.
         let mut ctrl = IntroController {
             phase: IntroPhase::Diorama(Box::new(DioramaStage::BannerDrop {
                 y: [0; 18],
                 vel: [0; 18],
                 hold_ticks: 0,
+                bounce_div: BOUNCE_FRAME_DIV - 1,
             })),
             pending_music: None,
             prng_state: 1,
@@ -1350,7 +1413,9 @@ mod tests {
             ctrl.tick_diorama(intro);
             match &ctrl.phase {
                 IntroPhase::Diorama(stage) => match stage.as_ref() {
-                    DioramaStage::BannerDrop { y, vel, hold_ticks } => {
+                    DioramaStage::BannerDrop {
+                        y, vel, hold_ticks, ..
+                    } => {
                         assert_eq!(*hold_ticks, expected_hold);
                         assert_eq!(*y, [0; 18]);
                         assert_eq!(*vel, [0; 18]);

@@ -252,9 +252,9 @@ fn run_headless_verify(out_dir: &Path, assets: &AssetPack) -> Result<(), String>
     fb.write_ppm(&title_path)
         .map_err(|e| format!("write {}: {e}", title_path.display()))?;
 
-    // 2. Intro diorama (60 frames).
+    // 2. Intro diorama (180 VBI ticks at 50 Hz = 60 bounce steps).
     intro.enter_diorama();
-    for _ in 0..60 {
+    for _ in 0..180 {
         intro.tick(assets);
     }
     intro.render(&mut fb, assets, Some((160, 100)));
@@ -494,6 +494,7 @@ impl App {
         self.input.raise_burst_remaining = 0;
         self.last_report.visible_sfx_flags = 0;
         self.sim_accum = 0.0;
+        self.vbi_accum = 0.0;
         self.mp_auto_flatten_target = 0;
         self.local_cmd_queue.clear();
     }
@@ -661,7 +662,18 @@ impl App {
             return cmd;
         }
         if let Some(cmd) = self.input.take_raise_burst_cmd(&self.hud_ui) {
-            return cmd;
+            let blocked = !self.state.paint_mode
+                && matches!(cmd, Command::RaiseLand { x, y } if Renderer::is_build_blocked(
+                    &self.state,
+                    x,
+                    y,
+                    self.last_report.visible_own_flags,
+                ));
+            if blocked {
+                self.input.raise_burst_remaining = 0;
+            } else {
+                return cmd;
+            }
         }
         if self.mp_auto_flatten_target != 0 && self.net.is_some() {
             if let Some(cmd) = next_mp_auto_flatten_cmd(&self.state, self.mp_auto_flatten_target) {
@@ -681,7 +693,18 @@ impl App {
             if let Some(cmd) = self.local_cmd_queue.pop_front() {
                 self.state.queue_command(self.state.local_side, cmd);
             } else if let Some(cmd) = self.input.take_raise_burst_cmd(&self.hud_ui) {
-                self.state.queue_command(self.state.local_side, cmd);
+                let blocked = !self.state.paint_mode
+                    && matches!(cmd, Command::RaiseLand { x, y } if Renderer::is_build_blocked(
+                        &self.state,
+                        x,
+                        y,
+                        self.last_report.visible_own_flags,
+                    ));
+                if blocked {
+                    self.input.raise_burst_remaining = 0;
+                } else {
+                    self.state.queue_command(self.state.local_side, cmd);
+                }
             }
             self.run_single_sim_tick();
             return;
@@ -1171,14 +1194,29 @@ impl App {
                 self.handle_paint_world_switch(arg);
             }
             InputAction::Command(cmd) => {
+                if !self.state.paint_mode {
+                    if let Command::RaiseLand { x, y } | Command::LowerLand { x, y } = cmd {
+                        if Renderer::is_build_blocked(
+                            &self.state,
+                            x,
+                            y,
+                            self.last_report.visible_own_flags,
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                const MAX_LOCAL_CMD_QUEUE: usize = 8;
                 if self.net.is_some() {
-                    self.local_cmd_queue.push_back(cmd);
+                    if self.local_cmd_queue.len() < MAX_LOCAL_CMD_QUEUE {
+                        self.local_cmd_queue.push_back(cmd);
+                    }
                 } else if matches!(cmd, Command::TogglePause) {
                     // Instant responsive pause in 1P mode.
                     self.state.paused = !self.state.paused;
                     self.state.anim_parity = 0;
-                } else {
-                    self.state.queue_command(self.state.local_side, cmd);
+                } else if self.local_cmd_queue.len() < MAX_LOCAL_CMD_QUEUE {
+                    self.local_cmd_queue.push_back(cmd);
                 }
             }
             InputAction::StartAutoFlatten { target_entity } => {
@@ -1476,9 +1514,16 @@ impl App {
 
         match self.mode {
             AppMode::Intro => {
-                self.intro.tick(&self.assets);
-                if let Some(ev) = self.intro.take_music_event() {
-                    self.dispatch_intro_music(ev);
+                self.vbi_accum += dt;
+                let vbi_period = 1.0 / VBI_HZ;
+                let mut steps = 0usize;
+                while self.vbi_accum >= vbi_period && steps < 4 {
+                    self.vbi_accum -= vbi_period;
+                    self.intro.tick(&self.assets);
+                    if let Some(ev) = self.intro.take_music_event() {
+                        self.dispatch_intro_music(ev);
+                    }
+                    steps += 1;
                 }
             }
             AppMode::Playing => {
@@ -2188,5 +2233,97 @@ mod tests {
         app.set_banner(format!("{}éü!", "ä".repeat(35)), 5.0);
         let mut fb = Framebuffer::new(app.assets.gameplay_palette.clone());
         app.render(&mut fb);
+    }
+
+    #[test]
+    fn intro_update_paces_at_50hz_vbi() {
+        use pop_assets::amiga::{HubbardSongData, IntroActorInit, IntroBinaryData};
+        use pop_assets::planar::Surface;
+
+        let mut app = make_test_app();
+        // Attach minimal IntroBinaryData so TITLE_IDLE_TICKS triggers diorama transition.
+        app.assets.presentation.intro = Some(IntroBinaryData {
+            map_terrain: [0x0f; 100],
+            map_object: [0; 100],
+            map_height: [0; 100],
+            actors: vec![
+                IntroActorInit {
+                    flags: 0,
+                    pc: 0,
+                    step: 0,
+                    move_delta: 0,
+                    tile: 0,
+                    dir_or_state: 0,
+                    sprite_base: 0,
+                };
+                16
+            ],
+            actor_sprite_table: vec![0; 92],
+            actor_build_table: vec![0x21; 30],
+            letter_indices: [0; 8],
+            banner_sprites: vec![Surface::solid(16, 32, 10); 8],
+            god_good: Surface::solid(64, 64, 15),
+            god_evil: Surface::solid(64, 64, 8),
+            dither_masks: [0; 22],
+            scripts: vec![vec![0xff]; 16],
+            credits: vec!["TEST".into()],
+            hubbard: HubbardSongData {
+                speed: 9,
+                semitone_table: [1024; 49],
+                synth_buf_offsets: [0; 3],
+                instruments: Vec::new(),
+                vibrato_table: Vec::new(),
+                orders: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                patterns: Vec::new(),
+            },
+        });
+
+        // 9.5 seconds at 60 Hz should NOT enter diorama yet (TITLE_IDLE_TICKS = 500 @ 50 Hz = 10.0 s).
+        for _ in 0..570 {
+            app.update(1.0 / 60.0);
+        }
+        assert!(!app.intro.is_diorama());
+
+        // Advancing another 0.6 seconds crosses 10.0 s and enters diorama.
+        for _ in 0..36 {
+            app.update(1.0 / 60.0);
+        }
+        assert!(app.intro.is_diorama());
+    }
+
+    #[test]
+    fn raise_lower_respects_build_blocked_and_buffers_rapid_1p_clicks() {
+        use pop_sim::types::EF_SETTLEMENT;
+
+        let mut app = make_test_app();
+        app.mode = AppMode::Playing;
+        app.state.terrain.clear();
+        app.state.factions[0].mana = 10_000;
+
+        // 1. No visible own units -> RaiseLand is blocked when not in paint_mode.
+        app.last_report.visible_own_flags = 0;
+        app.handle_input_action(InputAction::Command(Command::RaiseLand { x: 10, y: 10 }));
+        assert!(app.local_cmd_queue.is_empty());
+
+        // 2. Paint mode bypasses build restrictions.
+        app.state.paint_mode = true;
+        app.handle_input_action(InputAction::Command(Command::RaiseLand { x: 10, y: 10 }));
+        assert_eq!(app.local_cmd_queue.len(), 1);
+        app.local_cmd_queue.clear();
+        app.state.paint_mode = false;
+
+        // 3. With visible own settlement, two rapid clicks buffer cleanly and execute on consecutive ticks.
+        app.last_report.visible_own_flags = EF_SETTLEMENT;
+        let vidx = 10 * VERTEX_GRID + 10;
+        assert_eq!(app.state.terrain.heightmap[vidx], 0);
+        app.handle_input_action(InputAction::Command(Command::RaiseLand { x: 10, y: 10 }));
+        app.handle_input_action(InputAction::Command(Command::RaiseLand { x: 10, y: 10 }));
+        assert_eq!(app.local_cmd_queue.len(), 2);
+
+        app.step_simulation_if_ready();
+        assert_eq!(app.state.terrain.heightmap[vidx], 1);
+        app.step_simulation_if_ready();
+        assert_eq!(app.state.terrain.heightmap[vidx], 2);
+        assert!(app.local_cmd_queue.is_empty());
     }
 }

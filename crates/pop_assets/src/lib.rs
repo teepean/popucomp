@@ -1,9 +1,29 @@
 use std::fmt;
 
+pub mod amiga;
+pub mod dos;
 pub mod hunk;
 pub mod ofs;
+pub mod pack;
+pub mod planar;
 pub mod pp20;
 
+pub use amiga::{
+    match_world_index, parse_embedded_prg_media, parse_font_dat, parse_hanlon_bank,
+    parse_intro_hunk, parse_land_file, parse_level_dat_be, parse_load_pic, parse_mouths_pic,
+    parse_pic_4plane as parse_amiga_pic_4plane, parse_popsam, parse_spr320_file,
+    parse_sprites_file, world_params_match, AmigaLandFile, HanlonBank, HanlonNote, HanlonOrder,
+    HanlonSample, HubbardInstrument, HubbardSongData, IntroActorInit, IntroBinaryData, PopsamBank,
+    PopsamSample, AMIGA_LAND_BASE_LEN, AMIGA_LAND_EDITOR_FOOTER_LEN, AMIGA_LAND_HEADER_LEN,
+    AMIGA_LAND_TILE_COUNT, HANLON_STUB_MAX_BYTES, HANLON_TRAILER_MAGIC,
+};
+pub use dos::{
+    parse_keys_dat, parse_level_dat_le, parse_pic_4plane as parse_dos_pic_4plane, parse_vgafont,
+    parse_vgaicon, parse_vgaland, parse_vgaspr, parse_world_dat, KeyBinding, KeyBindings,
+    DOS_FONT_GLYPH_COUNT, DOS_ICON_COUNT, DOS_KEYS_LEN, DOS_LAND_TILE_COUNT, DOS_LEVEL_COUNT,
+    DOS_LEVEL_RECORD_LEN, DOS_MONSTER_COUNT, DOS_SPRITE_COUNT, DOS_WORLD_COUNT,
+    DOS_WORLD_RECORD_LEN,
+};
 pub use hunk::{
     detect_populous_prg_layout, parse_amiga_hunk, AmigaHunkImage, HunkReloc32, HunkSection,
     HunkSectionKind, PopulousPrgLayout, POPULOUS_PRG_FONT_END_OFFSET, POPULOUS_PRG_FONT_LEN,
@@ -11,6 +31,18 @@ pub use hunk::{
     POPULOUS_PRG_WRAPPED_CODE_LEN,
 };
 pub use ofs::{AdfImage, FilesystemKind, ADF_BLOCK_COUNT, ADF_BLOCK_SIZE, ADF_SIZE};
+pub use pack::{
+    AssetDiagnostics, AssetLoadConfig, AssetMode, AssetPack, AudioAssets, PresentationAssets,
+    TilePref, WorldAssets, WorldVisualSource,
+};
+pub use planar::{
+    clean_room_fallback_font, decode_amiga_chunk_interleaved, decode_amiga_monster_32x32,
+    decode_amiga_planar_seq, decode_amiga_row_interleaved, decode_amiga_sprite_16x16,
+    decode_amiga_sprite_16x32, decode_amiga_tile_32x24, decode_dos_sprite_16x16,
+    decode_dos_tile_32x24, decode_font_glyph_8x8, decode_unmasked_icon_16x16,
+    stitch_2x2_sprites_32x32, Palette, Surface, AMIGA_GAMEPLAY_PALETTE_12BIT,
+    DOS_GAMEPLAY_PALETTE_6BIT, TRANSPARENT,
+};
 pub use pp20::{decrunch_pp20_stream, unpack_hunk_if_packed, PP20_STUB_LEN};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +70,10 @@ pub(crate) mod test_util {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
             "../../../Populous-Populous-The-Promised-Lands_Amiga_EN/Populous & Populous - The Promised Lands.adf",
         )
+    }
+
+    pub fn local_dos_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../DATA")
     }
 
     pub fn sha256(data: &[u8]) -> [u8; 32] {

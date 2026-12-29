@@ -1,5 +1,6 @@
 pub mod prng;
 pub mod progression;
+pub mod terrain;
 pub mod types;
 pub mod world_names;
 
@@ -7,6 +8,7 @@ pub use prng::Prng;
 pub use progression::{
     advance_conquest, compute_final_score, deity_rank_name, level_record_for_id, DEITY_RANKS,
 };
+pub use terrain::{FlatlandEval, TerrainGrid};
 pub use types::{
     Command, Entity, FactionStats, GameOptions, LevelRecord, PlayerConfig, PlayerPerm, SfxId, Side,
     SimEvent, WorldParams, CASTLE_OVERLAYS, DEFAULT_MAGNET_TILE, DEMO_GOOD_MANA, DIR_DELTAS,

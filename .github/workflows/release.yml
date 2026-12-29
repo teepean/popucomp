@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+            artifact: popucomp-linux-x64.tar.gz
+            run_tests: true
+          - name: windows-x64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            artifact: popucomp-windows-x64.zip
+            run_tests: true
+          - name: windows-arm64
+            os: windows-latest
+            targets: aarch64-pc-windows-msvc
+            artifact: popucomp-windows-arm64.zip
+            run_tests: false
+          - name: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
+            artifact: popucomp-macos-universal.tar.gz
+            run_tests: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Install Linux SDL3 static build dependencies
+        if: matrix.name == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake ninja-build \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libjack-dev libsndio-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev libdecor-0-dev wayland-protocols \
+            libdrm-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev \
+            libdbus-1-dev libibus-1.0-dev libudev-dev libusb-1.0-0-dev \
+            libfribidi-dev libthai-dev
+
+      - name: Verify MSVC ARM64 cross-compiler tools
+        if: matrix.name == 'windows-arm64'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio ARM64 MSVC build tools (Microsoft.VisualStudio.Component.VC.Tools.ARM64) are missing on this runner."
+          }
+          $armCl = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Filter "cl.exe" -Recurse |
+            Where-Object { $_.FullName -match "\\Hostx64\\arm64\\cl\.exe$" } |
+            Select-Object -First 1
+          if (-not $armCl) {
+            throw "Hostx64\arm64\cl.exe not found under $vsPath"
+          }
+          Write-Host "Found MSVC ARM64 cross-compiler: $($armCl.FullName)"
+
+      - name: Install macOS build tools
+        if: matrix.name == 'macos-universal'
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew list ninja >/dev/null 2>&1 || brew install ninja
+
+      # Native runners run the full test suite with the default static-SDL3 feature.
+      # windows-arm64 cross-compiles from an x64 runner so native test execution is skipped.
+      - name: Run workspace tests
+        if: matrix.run_tests
+        run: cargo test --workspace --locked
+
+      - name: Build and package (Linux x64, static SDL3)
+        if: matrix.name == 'linux-x64'
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-gnu
+          BIN="target/x86_64-unknown-linux-gnu/release/popucomp"
+          ldd "$BIN"
+          if ldd "$BIN" | grep -qi sdl; then
+            echo "ERROR: $BIN unexpectedly links dynamically against SDL"
+            exit 1
+          fi
+          mkdir -p dist staging
+          cp "$BIN" README.md staging/
+          tar -C staging -czf "dist/${{ matrix.artifact }}" popucomp README.md
+
+      - name: Build and package (Windows x64, static SDL3)
+        if: matrix.name == 'windows-x64'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\popucomp.exe", "README.md" -Destination staging\
+          Compress-Archive -Path staging\popucomp.exe, staging\README.md -DestinationPath "dist\${{ matrix.artifact }}" -Force
+
+      - name: Build and package (Windows ARM64, static SDL3)
+        if: matrix.name == 'windows-arm64'
+        shell: pwsh
+        run: |
+          # Rust's cmake crate automatically selects -Thost=x64 -AARM64 for aarch64-pc-windows-msvc
+          # using the Visual Studio generator while keeping host build scripts on x64.
+          cargo build --release --locked --target aarch64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
+          Copy-Item "target\aarch64-pc-windows-msvc\release\popucomp.exe", "README.md" -Destination staging\
+          Compress-Archive -Path staging\popucomp.exe, staging\README.md -DestinationPath "dist\${{ matrix.artifact }}" -Force
+
+      - name: Build and package (macOS Universal, static SDL3)
+        if: matrix.name == 'macos-universal'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          CMAKE_OSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal/release dist staging
+          lipo -create \
+            target/aarch64-apple-darwin/release/popucomp \
+            target/x86_64-apple-darwin/release/popucomp \
+            -output target/universal/release/popucomp
+          lipo -info target/universal/release/popucomp
+          file target/universal/release/popucomp
+          cp target/universal/release/popucomp README.md staging/
+          tar -C staging -czf "dist/${{ matrix.artifact }}" popucomp README.md
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -lh dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

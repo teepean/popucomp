@@ -602,4 +602,86 @@ mod tests {
         let late = GameState::new_conquest(LATE_CONQUEST_MANA_ID, &recs, &worlds, Side::Good);
         assert_eq!(late.factions[Side::Evil.index()].mana, LATE_CONQUEST_EVIL_MANA);
     }
+
+    #[test]
+    fn armageddon_stranded_walker_bridges_sea_into_final_battle() {
+        use crate::types::EF_WALKER;
+
+        let mut s = GameState::new_tutorial(WorldParams::default());
+        s.terrain.clear();
+        for e in &mut s.entities {
+            *e = Entity::default();
+        }
+        s.entity_count = 0;
+
+        // Build two separate islands: North island around (32, 32) and South island at y = 40..=44
+        // separated by 6 tiles of open sea (y = 34..=39).
+        for y in 30..=34 {
+            for x in 30..=34 {
+                s.terrain.raise_vertex(x, y);
+            }
+        }
+        for y in 40..=45 {
+            for x in 28..=36 {
+                s.terrain.raise_vertex(x, y);
+            }
+        }
+        s.terrain.compile_tiles(0, 0, 63, 63);
+        s.terrain.reset_dirty_bbox();
+
+        s.armageddon = true;
+        s.factions[0].magnet_tile = DEFAULT_MAGNET_TILE;
+        s.factions[1].magnet_tile = DEFAULT_MAGNET_TILE;
+        s.factions[0].leader_idx = 1;
+        s.factions[1].leader_idx = 90; // Stale dead leader slot should be cleaned up automatically.
+        s.players[0].is_ai = false;
+        s.players[1].is_ai = true;
+
+        // Good giant mega-unit waiting at (32, 32).
+        let center = DEFAULT_MAGNET_TILE;
+        s.entities[0] = Entity {
+            flags: EF_WALKER,
+            owner: Side::Good,
+            vision_range: 4,
+            weapon_rating: 20,
+            strength: 20_000,
+            tile_idx: center,
+            ..Entity::default()
+        };
+        s.terrain.tile_entity[center as usize] = 1;
+
+        // Lone Evil survivor stranded on the south island at (30, 42).
+        let evil_start = 42 * 64 + 30;
+        s.entities[1] = Entity {
+            flags: EF_WALKER,
+            owner: Side::Evil,
+            vision_range: 1,
+            weapon_rating: 1,
+            strength: 150,
+            tile_idx: evil_start,
+            ..Entity::default()
+        };
+        s.terrain.tile_entity[evil_start as usize] = 2;
+        s.entity_count = 2;
+
+        // Evil must build a direct bridge across the sea without wandering south and reach (32, 32)
+        // for the final battle well within 160 ticks (~10 tiles * 9 ticks).
+        let mut min_y_seen = 42u16;
+        let mut max_y_seen = 42u16;
+        for _ in 0..160 {
+            let _ = s.step_tick();
+            if s.entities[1].flags != 0 {
+                let ey = s.entities[1].tile_idx >> 6;
+                min_y_seen = min_y_seen.min(ey);
+                max_y_seen = max_y_seen.max(ey);
+            }
+            if s.game_over.is_some() {
+                break;
+            }
+        }
+        assert_eq!(s.game_over, Some(Side::Good), "final Armageddon battle must complete");
+        assert!(max_y_seen <= 42, "walker wandered south to y={max_y_seen} instead of bridging north");
+        assert!(min_y_seen <= 33, "walker never reached center battle (min_y={min_y_seen})");
+        assert_eq!(s.factions[1].leader_idx, 0);
+    }
 }

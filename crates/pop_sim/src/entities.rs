@@ -2,10 +2,10 @@ use crate::phenomena;
 use crate::prng::Prng;
 use crate::terrain::TerrainGrid;
 use crate::types::{
-    Entity, FactionStats, GameOptions, PlayerConfig, SfxId, Side, SimEvent, WorldParams,
-    CASTLE_OVERLAYS, DIR_DELTAS, EF_BATTLE, EF_BLOCKED, EF_CHEER, EF_DROWN, EF_RUINS,
-    EF_SETTLEMENT, EF_STUCK, EF_WALKER, ENTITY_CAP, MAX_UNIT_STRENGTH, MIN_MANA,
-    SPIRAL_25, TILE_COUNT, TOTAL_ENTITY_SLOTS,
+    Entity, FactionStats, GameOptions, PlayerConfig, PlayerPerm, SfxId, Side, SimEvent,
+    WorldParams, CASTLE_OVERLAYS, DIR_DELTAS, EF_BATTLE, EF_BLOCKED, EF_CHEER, EF_DROWN,
+    EF_RUINS, EF_SETTLEMENT, EF_STUCK, EF_WALKER, ENTITY_CAP, MANA_THRESHOLDS, MAX_UNIT_STRENGTH,
+    MIN_MANA, SPIRAL_25, TILE_COUNT, TOTAL_ENTITY_SLOTS, VERTEX_GRID,
 };
 
 /// Shared mutable world view passed to entity simulation and divine powers.
@@ -458,6 +458,13 @@ pub fn recount_factions(
             players[opp].enemy_oldest_target = enemy_oldest_walker[opp];
         }
     }
+
+    for f in factions.iter_mut() {
+        let lidx = f.leader_idx as usize;
+        if lidx != 0 && (lidx > ENTITY_CAP || entities[lidx - 1].flags == 0) {
+            f.leader_idx = 0;
+        }
+    }
 }
 
 fn is_settleable_tile(terrain: &TerrainGrid, owner: Side, tile: u16, require_empty: bool) -> bool {
@@ -616,33 +623,8 @@ fn choose_directed_delta(ctx: &mut SimCtx<'_>, idx: usize, target_tile: u16) -> 
     let knight = is_knight(&e);
     let start_dir = dir_toward(tile, target_tile);
 
-    // Check direct obstacle to queue water/swamp bridge Raise Land for AI / Armageddon.
-    let direct_delta = DIR_DELTAS[start_dir];
-    let direct_rc = ctx.terrain.check_walkable(tile, direct_delta);
-    let s = owner.index();
-    if let Some(dest) = offset_tile(tile, direct_delta) {
-        let is_water = direct_rc == 3;
-        let is_swamp = direct_rc == 0 && ctx.terrain.tile_terrain[dest] == 0x35;
-        let can_bridge_water = is_water
-            && (*ctx.armageddon
-                || (ctx.players[s].is_ai && !ctx.game_options.contains(GameOptions::CANNOT_BUILD)));
-        let can_bridge_swamp = is_swamp
-            && !*ctx.armageddon
-            && ctx.players[s].is_ai
-            && !ctx.game_options.contains(GameOptions::ONLY_BUILD_UP);
-        if (can_bridge_water || can_bridge_swamp) && ctx.players[s].cmd == 0 {
-            ctx.players[s].cmd = 1;
-            ctx.players[s].arg1 = (dest & 63) as u8;
-            ctx.players[s].arg2 = (dest >> 6) as u8;
-        }
-    }
-
-    let mut fallback = None;
-    for k in 0..8 {
-        let dir = (start_dir + k) & 7;
-        let delta = DIR_DELTAS[dir];
-        let rc = ctx.terrain.check_walkable(tile, delta);
-        let passable = match rc {
+    let is_dir_passable = |ctx: &SimCtx<'_>, delta: i16| -> bool {
+        match ctx.terrain.check_walkable(tile, delta) {
             0 => {
                 if knight {
                     offset_tile(tile, delta)
@@ -654,14 +636,65 @@ fn choose_directed_delta(ctx: &mut SimCtx<'_>, idx: usize, target_tile: u16) -> 
             }
             2 => *ctx.armageddon,
             _ => false,
-        };
-        if !passable {
+        }
+    };
+
+    // 1. Direct step toward target: take immediately if passable and clear wall-follow memory.
+    let direct_delta = DIR_DELTAS[start_dir];
+    if is_dir_passable(ctx, direct_delta) {
+        ctx.entities[idx].avoid_delta = 0;
+        return direct_delta;
+    }
+
+    // 2. Direct obstacle blocked: queue water/swamp bridge Raise Land for AI / Armageddon,
+    //    and wait 1 tick on the shore so the unit steps straight onto the newly raised tile
+    //    instead of wandering away along the coastline.
+    let direct_rc = ctx.terrain.check_walkable(tile, direct_delta);
+    let s = owner.index();
+    if let Some(dest) = offset_tile(tile, direct_delta) {
+        let dest_x = (dest & 63) as u8;
+        let dest_y = (dest >> 6) as u8;
+        let is_water = direct_rc == 3;
+        let is_swamp = direct_rc == 0 && ctx.terrain.tile_terrain[dest] == 0x35;
+        let ai_can_raise = ctx.players[s].is_ai
+            && ctx.players[s]
+                .options_flags
+                .contains(PlayerPerm::MODIFY_LAND)
+            && !ctx.game_options.contains(GameOptions::CANNOT_BUILD)
+            && ctx.factions[s].mana >= MANA_THRESHOLDS[1];
+        let can_bridge_water = is_water && (*ctx.armageddon || ai_can_raise);
+        let can_bridge_swamp = is_swamp
+            && !*ctx.armageddon
+            && ai_can_raise
+            && !ctx.game_options.contains(GameOptions::ONLY_BUILD_UP)
+            && ctx.terrain.heightmap[dest_y as usize * VERTEX_GRID + dest_x as usize] < 8;
+
+        if can_bridge_water || can_bridge_swamp {
+            if ctx.players[s].cmd == 0 {
+                ctx.players[s].cmd = 1;
+                ctx.players[s].arg1 = dest_x;
+                ctx.players[s].arg2 = dest_y;
+                ctx.entities[idx].avoid_delta = 0;
+                return 0;
+            }
+            if *ctx.armageddon && can_bridge_water {
+                // Another unit claimed cmd this tick; hold shore position until next tick's raise.
+                ctx.entities[idx].avoid_delta = 0;
+                return 0;
+            }
+        }
+    }
+
+    // 3. Clockwise obstacle wall-following starting at `ideal - 1` (`FUN_12e5_0e26`).
+    let mut fallback = None;
+    for k in 0..8 {
+        let dir = (start_dir + 7 + k) & 7;
+        let delta = DIR_DELTAS[dir];
+        if !is_dir_passable(ctx, delta) {
             continue;
         }
         if delta as i8 != e.avoid_delta {
-            if k > 0 {
-                ctx.entities[idx].avoid_delta = (-delta) as i8;
-            }
+            ctx.entities[idx].avoid_delta = (-delta) as i8;
             return delta;
         }
         if fallback.is_none() {

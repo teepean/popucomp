@@ -165,9 +165,9 @@ Download portable static-SDL3 binaries from [GitHub Releases](https://github.com
 - `popucomp-linux-x64.tar.gz` (`x86_64-unknown-linux-gnu`)
 - `popucomp-windows-x64.zip` (`x86_64-pc-windows-msvc`)
 - `popucomp-windows-arm64.zip` (`aarch64-pc-windows-msvc`)
-- `popucomp-macos-universal.tar.gz` (`arm64` + `x86_64` Universal binary)
+- `popucomp-macos-universal.tar.gz` (`arm64` + `x86_64` Universal `popucomp.app` bundle)
 
-Each archive contains only `popucomp` (or `popucomp.exe`) and this `README.md`.
+Linux and Windows archives contain `popucomp` (or `popucomp.exe`) and this `README.md`. The macOS archive contains `popucomp.app` and this `README.md` — launch `popucomp.app` from Finder, or pass CLI flags via `./popucomp.app/Contents/MacOS/popucomp` (e.g., `--amiga`, `--dos`, `--host`, `--connect`, `--headless-verify`).
 
 ## Building from Source
 
@@ -237,6 +237,43 @@ lipo -create \
   -output target/universal/release/popucomp
 
 lipo -info target/universal/release/popucomp
+```
+
+To wrap the universal binary into a Finder-launchable `popucomp.app` bundle (matching the release archive):
+
+```bash
+mkdir -p popucomp.app/Contents/MacOS
+cp target/universal/release/popucomp popucomp.app/Contents/MacOS/popucomp
+chmod +x popucomp.app/Contents/MacOS/popucomp
+cat > popucomp.app/Contents/Info.plist <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>popucomp</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.teepean.popucomp</string>
+  <key>CFBundleName</key>
+  <string>popucomp</string>
+  <key>CFBundleDisplayName</key>
+  <string>popucomp</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+# Launch via Finder, or run from Terminal with CLI options:
+./popucomp.app/Contents/MacOS/popucomp --amiga "/path/to/Populous.adf" --dos "/path/to/DATA"
 ```
 
 ### Windows

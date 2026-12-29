@@ -141,7 +141,7 @@ jobs:
           Copy-Item "target\aarch64-pc-windows-msvc\release\popucomp.exe", "README.md" -Destination staging\
           Compress-Archive -Path staging\popucomp.exe, staging\README.md -DestinationPath "dist\${{ matrix.artifact }}" -Force
 
-      - name: Build and package (macOS Universal, static SDL3)
+      - name: Build and package (macOS Universal .app, static SDL3)
         if: matrix.name == 'macos-universal'
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -149,15 +149,61 @@ jobs:
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
-          mkdir -p target/universal/release dist staging
+          APP_DIR="staging/popucomp.app"
+          mkdir -p target/universal/release dist "$APP_DIR/Contents/MacOS"
           lipo -create \
             target/aarch64-apple-darwin/release/popucomp \
             target/x86_64-apple-darwin/release/popucomp \
             -output target/universal/release/popucomp
-          lipo -info target/universal/release/popucomp
-          file target/universal/release/popucomp
-          cp target/universal/release/popucomp README.md staging/
-          tar -C staging -czf "dist/${{ matrix.artifact }}" popucomp README.md
+          cp target/universal/release/popucomp "$APP_DIR/Contents/MacOS/popucomp"
+          chmod +x "$APP_DIR/Contents/MacOS/popucomp"
+          lipo -info "$APP_DIR/Contents/MacOS/popucomp"
+          file "$APP_DIR/Contents/MacOS/popucomp"
+
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF#refs/tags/v}"
+          else
+            RAW_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/pop_app/Cargo.toml | head -n 1)"
+          fi
+          SHORT_VER="${RAW_VER:-0.1.0}"
+          if [[ ! "$SHORT_VER" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            SHORT_VER="0.1.0"
+          fi
+          BUNDLE_VER="$(printf '%s' "$SHORT_VER" | sed -E 's/^([0-9]+(\.[0-9]+){0,2}).*/\1/')"
+          case "$BUNDLE_VER" in
+            [0-9]*) ;;
+            *) BUNDLE_VER="0.1.0" ;;
+          esac
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>popucomp</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.teepean.popucomp</string>
+            <key>CFBundleName</key>
+            <string>popucomp</string>
+            <key>CFBundleDisplayName</key>
+            <string>popucomp</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${SHORT_VER}</string>
+            <key>CFBundleVersion</key>
+            <string>${BUNDLE_VER}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          cp README.md staging/
+          tar -C staging -czf "dist/${{ matrix.artifact }}" popucomp.app README.md
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4

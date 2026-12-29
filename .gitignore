@@ -1,0 +1,12 @@
+/target/
+/saves/
+/.superpowers/
+/verify_out/
+*.adf
+*.ADF
+*.DAT
+*.dat
+*.GAM
+*.gam
+*.pic
+*.PIC
